@@ -1,0 +1,138 @@
+diff --git a/gateway/run.py b/gateway/run.py
+index 45032014c..5f1a4b532 100644
+--- a/gateway/run.py
++++ b/gateway/run.py
+@@ -348,10 +348,29 @@ def _is_gateway_silent_final_response(text: Any) -> bool:
+ 
+     Gateway tools such as Photon reactions can already produce the user-facing
+     effect for a turn. The agent loop still needs a final assistant message for
+-    role alternation, so it emits this exact sentinel; the gateway then drops
+-    the outbound text instead of sending a junk fallback like "ok".
++    role alternation, so it emits this sentinel; the gateway then drops the
++    outbound text instead of sending a junk fallback like "ok".
++
++    Be deliberately tolerant of common model formatting mistakes (wrapping the
++    sentinel in quotes/backticks or a one-line code fence) while still requiring
++    the whole response to be only the sentinel.
+     """
+-    return str(text or "").strip() == _GATEWAY_SILENT_FINAL_SENTINEL
++    body = str(text or "").strip().replace("\ufeff", "").replace("\u200b", "")
++    if body == _GATEWAY_SILENT_FINAL_SENTINEL:
++        return True
++    if body.startswith("```") and body.endswith("```"):
++        inner = body[3:-3].strip()
++        lines = inner.splitlines()
++        if len(lines) >= 2 and re.fullmatch(r"[A-Za-z0-9_-]+", lines[0].strip()):
++            inner = "\n".join(lines[1:]).strip()
++        return inner == _GATEWAY_SILENT_FINAL_SENTINEL
++    for quote in ('"', "'", "`"):
++        if body.startswith(quote) and body.endswith(quote):
++            body = body[1:-1].strip()
++            break
++    if body == _GATEWAY_SILENT_FINAL_SENTINEL:
++        return True
++    return False
+ 
+ 
+ def _sanitize_gateway_final_response(platform: Any, text: str) -> str:
+diff --git a/plugins/platforms/photon/adapter.py b/plugins/platforms/photon/adapter.py
+index 621b9e365..cc8fd5e35 100644
+--- a/plugins/platforms/photon/adapter.py
++++ b/plugins/platforms/photon/adapter.py
+@@ -79,6 +79,24 @@ _DEFAULT_SIDECAR_BIND = "127.0.0.1"
+ # size to ~16 KB.  Keep a conservative cap that matches BlueBubbles.
+ _MAX_MESSAGE_LENGTH = 8000
+ _DEFAULT_SEND_CHUNK_DELAY_SECONDS = 0.35
++_SILENT_FINAL_SENTINEL = "[[HERMES_SILENT_FINAL]]"
++
++
++def _is_silent_final_content(content: Any) -> bool:
++    """Return True when outbound content is only the gateway silent sentinel."""
++    body = str(content or "").strip().replace("\ufeff", "").replace("\u200b", "")
++    if body == _SILENT_FINAL_SENTINEL:
++        return True
++    if body.startswith("```") and body.endswith("```"):
++        inner = body[3:-3].strip()
++        lines = inner.splitlines()
++        if len(lines) >= 2 and re.fullmatch(r"[A-Za-z0-9_-]+", lines[0].strip()):
++            inner = "\n".join(lines[1:]).strip()
++        return inner == _SILENT_FINAL_SENTINEL
++    for quote in ('"', "'", "`"):
++        if body.startswith(quote) and body.endswith(quote):
++            return body[1:-1].strip() == _SILENT_FINAL_SENTINEL
++    return False
+ 
+ # Leading-emoji → tapback mapping for outbound messages.  When the agent's
+ # reply starts with one of these emojis and we have a reply_to target, the
+@@ -822,8 +840,17 @@ class PhotonAdapter(BasePlatformAdapter):
+         reply_to: Optional[str] = None,
+         metadata: Optional[Dict[str, Any]] = None,
+     ) -> SendResult:
++        # Defense in depth for Photon/iMessage: even if a caller bypasses the
++        # gateway final-response sanitizer, never leak the internal silent-final
++        # sentinel as a visible iMessage bubble.
++        if _is_silent_final_content(content):
++            return SendResult(success=True)
++
+         formatted = self.format_message(content)
+ 
++        if _is_silent_final_content(formatted):
++            return SendResult(success=True)
++
+         # Leading-emoji → tapback interception.  If the outbound message
+         # starts with a recognized emoji and we're replying to a user
+         # message, send the emoji as a tapback reaction and strip it from
+diff --git a/tests/gateway/test_telegram_noise_filter.py b/tests/gateway/test_telegram_noise_filter.py
+index 3697ee066..c2be03759 100644
+--- a/tests/gateway/test_telegram_noise_filter.py
++++ b/tests/gateway/test_telegram_noise_filter.py
+@@ -87,4 +87,22 @@ def test_telegram_final_response_keeps_normal_answers():
+ def test_silent_final_sentinel_suppresses_gateway_delivery_for_any_platform():
+     """Reaction-only turns should be able to end without a text bubble."""
+     assert _sanitize_gateway_final_response("photon", _GATEWAY_SILENT_FINAL_SENTINEL) == ""
++    assert _sanitize_gateway_final_response(Platform("photon"), _GATEWAY_SILENT_FINAL_SENTINEL) == ""
+     assert _sanitize_gateway_final_response(Platform.TELEGRAM, _GATEWAY_SILENT_FINAL_SENTINEL) == ""
++
++
++def test_silent_final_sentinel_tolerates_common_model_wrapping():
++    """Photon reaction-only turns should still suppress if the model wraps the sentinel."""
++    wrapped = [
++        f"`{_GATEWAY_SILENT_FINAL_SENTINEL}`",
++        f'"{_GATEWAY_SILENT_FINAL_SENTINEL}"',
++        f"```\n{_GATEWAY_SILENT_FINAL_SENTINEL}\n```",
++        f"```text\n{_GATEWAY_SILENT_FINAL_SENTINEL}\n```",
++    ]
++    for text in wrapped:
++        assert _sanitize_gateway_final_response("photon", text) == ""
++
++
++def test_silent_final_sentinel_does_not_suppress_explanatory_text():
++    text = f"sent reaction, final: {_GATEWAY_SILENT_FINAL_SENTINEL}"
++    assert _sanitize_gateway_final_response("photon", text) == text
+diff --git a/tests/plugins/platforms/photon/test_outbound_media.py b/tests/plugins/platforms/photon/test_outbound_media.py
+index 0033b3181..fd933f48f 100644
+--- a/tests/plugins/platforms/photon/test_outbound_media.py
++++ b/tests/plugins/platforms/photon/test_outbound_media.py
+@@ -38,6 +38,22 @@ def _capture_sidecar(adapter: PhotonAdapter) -> List[Tuple[str, Dict[str, Any]]]
+     return calls
+ 
+ 
++@pytest.mark.asyncio
++async def test_send_suppresses_silent_final_sentinel(monkeypatch: pytest.MonkeyPatch) -> None:
++    adapter = _make_adapter(monkeypatch)
++    calls = _capture_sidecar(adapter)
++
++    for content in (
++        "[[HERMES_SILENT_FINAL]]",
++        "`[[HERMES_SILENT_FINAL]]`",
++        "```\n[[HERMES_SILENT_FINAL]]\n```",
++    ):
++        result = await adapter.send("any;-;+15551234567", content)
++        assert result.success is True
++
++    assert calls == []
++
++
+ @pytest.fixture()
+ def real_file(tmp_path) -> str:
+     p = tmp_path / "photo.jpg"

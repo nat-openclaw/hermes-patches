@@ -1,0 +1,477 @@
+diff --git a/gateway/config.py b/gateway/config.py
+index e1c920874..46c45e23a 100644
+--- a/gateway/config.py
++++ b/gateway/config.py
+@@ -1136,7 +1136,7 @@ def load_gateway_config() -> GatewayConfig:
+                     if isinstance(group_allowed_chats, list):
+                         group_allowed_chats = ",".join(str(v) for v in group_allowed_chats)
+                     os.environ["TELEGRAM_GROUP_ALLOWED_CHATS"] = str(group_allowed_chats)
+-                for _telegram_extra_key in ("guest_mode", "disable_link_previews", "observe_unmentioned_group_messages"):
++                for _telegram_extra_key in ("guest_mode", "disable_link_previews", "observe_unmentioned_group_messages", "split_multiline_messages"):
+                     if _telegram_extra_key in telegram_cfg:
+                         plat_data = platforms_data.setdefault(Platform.TELEGRAM.value, {})
+                         if not isinstance(plat_data, dict):
+diff --git a/gateway/platforms/telegram.py b/gateway/platforms/telegram.py
+index eec156bba..c8de9ff1f 100644
+--- a/gateway/platforms/telegram.py
++++ b/gateway/platforms/telegram.py
+@@ -412,6 +412,7 @@ class TelegramAdapter(BasePlatformAdapter):
+         self._mention_patterns = self._compile_mention_patterns()
+         self._reply_to_mode: str = getattr(config, 'reply_to_mode', 'first') or 'first'
+         self._disable_link_previews: bool = self._coerce_bool_extra("disable_link_previews", False)
++        self._split_multiline_messages: bool = self._coerce_bool_extra("split_multiline_messages", False)
+         # Buffer rapid/album photo updates so Telegram image bursts are handled
+         # as a single MessageEvent instead of self-interrupting multiple turns.
+         self._media_batch_delay_seconds = float(os.getenv("HERMES_TELEGRAM_MEDIA_BATCH_DELAY_SECONDS", "0.8"))
+@@ -1833,7 +1834,7 @@ class TelegramAdapter(BasePlatformAdapter):
+         """Determine if this message chunk should thread to the original message.
+ 
+         Args:
+-            reply_to: The original message ID to reply to
++            reply_to: The message ID to reply to
+             chunk_index: Index of this chunk (0 = first chunk)
+ 
+         Returns:
+@@ -1841,13 +1842,32 @@ class TelegramAdapter(BasePlatformAdapter):
+         """
+         if not reply_to:
+             return False
+-        mode = self._reply_to_mode
+-        if mode == "off":
+-            return False
+-        elif mode == "all":
++        if self._reply_to_mode == "all":
+             return True
+-        else:  # "first" (default)
++        if self._reply_to_mode == "first":
+             return chunk_index == 0
++        return False
++
++    def _split_text(self, content: str, *, raw_content: Optional[str] = None) -> List[str]:
++        """Split outbound text into separate Telegram messages.
++
++        When ``split_multiline_messages`` is enabled, short chatty replies
++        separated by blank lines are delivered as separate messages (like
++        natural texting), while code blocks stay intact. Without it, returns
++        a single-element list and ``truncate_message`` handles oversized
++        messages downstream.
++        """
++        if not content:
++            return [content]
++        if not self._split_multiline_messages:
++            return [content]
++        # Split after each newline to mimic natural single-bubble-per-sentence
++        # texting.  Blank lines (paragraph breaks) split too, but single newlines
++        # are enough so separate Telegram bubbles arrive for each logical line.
++        if "```" in (raw_content or content):
++            return [content]
++        chunks = [part.strip() for part in re.split(r"\n\s*\n*|\n", content) if part.strip()]
++        return chunks or [content]
+ 
+     async def send(
+         self,
+@@ -1871,9 +1891,15 @@ class TelegramAdapter(BasePlatformAdapter):
+         try:
+             # Format and split message if needed
+             formatted = self.format_message(content)
+-            chunks = self.truncate_message(
+-                formatted, self.MAX_MESSAGE_LENGTH, len_fn=utf16_len,
+-            )
++            # Split on blank lines first (like natural texting), then truncate
++            # any oversized chunks.
++            text_parts = self._split_text(formatted, raw_content=content)
++            chunks: List[str] = []
++            for part in text_parts:
++                part_chunks = self.truncate_message(
++                    part, self.MAX_MESSAGE_LENGTH, len_fn=utf16_len,
++                )
++                chunks.extend(part_chunks)
+             if len(chunks) > 1:
+                 # truncate_message appends a raw " (1/2)" suffix. Escape the
+                 # MarkdownV2-special parentheses so Telegram doesn't reject the
+@@ -2182,6 +2208,17 @@ class TelegramAdapter(BasePlatformAdapter):
+         if not self._bot:
+             return SendResult(success=False, error="Not connected")
+ 
++        # Final streamed replies normally arrive via edit_message(), not send().
++        # Honor split_multiline_messages here too so chatty Telegram replies
++        # separated by blank lines become separate bubbles instead of one edited
++        # wall of text.  Keep code blocks intact.
++        if finalize:
++            text_parts = self._split_text(content, raw_content=content)
++            if len(text_parts) > 1:
++                return await self._edit_multiline_split(
++                    chat_id, message_id, text_parts, metadata=metadata,
++                )
++
+         # Pre-flight: if content already exceeds the limit, split-and-deliver
+         # without round-tripping a doomed edit.
+         if utf16_len(content) > self.MAX_MESSAGE_LENGTH:
+@@ -2301,6 +2338,80 @@ class TelegramAdapter(BasePlatformAdapter):
+             )
+             return SendResult(success=False, error=str(e))
+ 
++    async def _edit_multiline_split(
++        self,
++        chat_id: str,
++        message_id: str,
++        text_parts: List[str],
++        *,
++        metadata: Optional[Dict[str, Any]] = None,
++    ) -> SendResult:
++        """Finalize an edited Telegram reply as multiple natural bubbles.
++
++        Streaming sends a placeholder/progress message first, then finalizes by
++        editing that message.  ``send()`` already honors split_multiline_messages,
++        but this edit path used to collapse blank-line-separated replies back
++        into one bubble.  Edit the first part in place, then send each remaining
++        part as a normal reply continuation so the user's Telegram DM reads like
++        separate text messages.
++        """
++        if not text_parts:
++            return SendResult(success=True, message_id=message_id)
++
++        first_part = text_parts[0]
++        try:
++            formatted = self.format_message(first_part)
++            try:
++                await self._bot.edit_message_text(
++                    chat_id=int(chat_id),
++                    message_id=int(message_id),
++                    text=formatted,
++                    parse_mode=ParseMode.MARKDOWN_V2,
++                )
++            except Exception as fmt_err:
++                if "not modified" not in str(fmt_err).lower():
++                    logger.warning(
++                        "[%s] MarkdownV2 multiline edit failed, falling back to plain text: %s",
++                        self.name,
++                        fmt_err,
++                    )
++                    await self._bot.edit_message_text(
++                        chat_id=int(chat_id),
++                        message_id=int(message_id),
++                        text=_strip_mdv2(formatted),
++                    )
++        except Exception as e:
++            if "not modified" not in str(e).lower():
++                return SendResult(success=False, error=str(e))
++
++        continuation_ids: list[str] = []
++        prev_id = str(message_id)
++        for part in text_parts[1:]:
++            result = await self.send(
++                chat_id,
++                part,
++                reply_to=prev_id,
++                metadata=metadata,
++            )
++            if not result.success:
++                return SendResult(
++                    success=False,
++                    message_id=prev_id,
++                    error=result.error or "multiline_continuation_failed",
++                    retryable=result.retryable,
++                    continuation_message_ids=tuple(continuation_ids),
++                )
++            if result.message_id:
++                prev_id = str(result.message_id)
++                continuation_ids.append(prev_id)
++
++        return SendResult(
++            success=True,
++            message_id=prev_id,
++            raw_response={"split_multiline": True},
++            continuation_message_ids=tuple(continuation_ids),
++        )
++
+     async def _edit_overflow_split(
+         self,
+         chat_id: str,
+diff --git a/gateway/stream_consumer.py b/gateway/stream_consumer.py
+index 53434da3c..4aa931858 100644
+--- a/gateway/stream_consumer.py
++++ b/gateway/stream_consumer.py
+@@ -163,6 +163,17 @@ class GatewayStreamConsumer:
+         # streaming, even if the final edit (cursor removal etc.)
+         # subsequently failed.
+         self._final_content_delivered = False
++        # True when the overflow split edit at line ~551 carried
++        # finalize=True.  The got_done block must not re-finalize in
++        # that case (would re-split the full text into the adopted
++        # continuation, duplicating chunks on screen).
++        self._overflow_edit_sent_finalize = False
++        # True when adapter.send() was called for a real (non-draft)
++        # message.  Draft-only paths use send_draft which doesn't set
++        # this.  The got_done skip block uses this to avoid claiming
++        # final delivery when only drafts were sent (gateway must still
++        # deliver the real sendMessage).
++        self._real_send_happened = False
+         # Cache adapter lifecycle capability: only platforms that need an
+         # explicit finalize call (e.g. DingTalk AI Cards) force us to make
+         # a redundant final edit.  Everyone else keeps the fast path.
+@@ -485,6 +496,7 @@ class GatewayStreamConsumer:
+                     )
+ 
+                 current_update_visible = False
++                self._overflow_edit_sent_finalize = False
+                 if should_edit and self._accumulated:
+                     # Split overflow: if accumulated text exceeds the platform
+                     # limit, split into properly sized chunks.
+@@ -558,6 +570,10 @@ class GatewayStreamConsumer:
+                             # fallback final-send path can deliver the remaining
+                             # continuation without dropping content.
+                             break
++                        # The split edit carried finalize=True — the adapter
++                        # already received its finalize signal.  Got_done
++                        # must not re-finalize (would re-split full text).
++                        self._overflow_edit_sent_finalize = True
+                         self._accumulated = self._accumulated[split_at:].lstrip("\n")
+                         self._message_id = None
+                         self._last_sent_text = ""
+@@ -571,13 +587,15 @@ class GatewayStreamConsumer:
+                     # leave the previous segment stuck in a loading state when
+                     # the next segment (tool progress, next chunk) creates a
+                     # new message below it.  got_done has its own finalize
+-                    # path below so we don't finalize here for it.
++                    # path below so we don't finalize here for it — otherwise
++                    # multiline splits (and other finalization side-effects)
++                    # fire twice.
+                     current_update_visible = await self._send_or_edit(
+                         display_text,
+-                        finalize=(got_done or got_segment_break),
++                        finalize=got_segment_break,
+                         # A segment-break finalize closes a preamble, not the
+                         # turn-final answer — only got_done marks delivered (#29346).
+-                        is_turn_final=got_done,
++                        is_turn_final=False,
+                     )
+                     self._last_edit_time = time.monotonic()
+ 
+@@ -589,22 +607,41 @@ class GatewayStreamConsumer:
+                     if self._accumulated:
+                         if self._fallback_final_send:
+                             await self._send_fallback_final(self._accumulated)
+-                        elif current_update_visible and (
++                        elif current_update_visible and self._real_send_happened and (
+                             not self._adapter_requires_finalize
+-                            or self._last_edit_overflowed
++                            or (self._last_edit_overflowed
++                                and self._overflow_edit_sent_finalize)
+                         ):
+                             # Mid-stream edit above already delivered the
+-                            # final accumulated content.  Skip the redundant
+-                            # final edit for adapters that don't need an
+-                            # explicit finalize signal, and for any adapter
+-                            # when that edit split-and-delivered across
+-                            # continuations: the split edit carried
+-                            # finalize=True itself, and re-finalizing with
+-                            # the full text would overflow-split again into
+-                            # the adopted continuation, duplicating chunks
+-                            # on screen.
++                            # final accumulated content via a real send.
++                            # Skip the redundant final edit for adapters
++                            # that don't need an explicit finalize signal,
++                            # and for any adapter when that edit split-and-
++                            # delivered across continuations with
++                            # finalize=True.  For REQUIRES_EDIT_FINALIZE
++                            # adapters where the split edit did NOT carry
++                            # finalize, we must still send the explicit
++                            # finalize below.
+                             self._final_response_sent = True
+                             self._final_content_delivered = True
++                        elif current_update_visible and not self._real_send_happened:
++                            # Draft-only streaming: mid-stream edits were
++                            # send_draft frames (no real message_id).  Send
++                            # the final answer as a real sendMessage so the
++                            # user sees it in their history.
++                            result = await self.adapter.send(
++                                chat_id=self.chat_id,
++                                content=self._accumulated,
++                                reply_to=self._initial_reply_to_id,
++                                metadata=self.metadata,
++                            )
++                            if result.success:
++                                self._already_sent = True
++                                self._real_send_happened = True
++                                if result.message_id:
++                                    self._message_id = str(result.message_id)
++                                self._final_response_sent = True
++                                self._final_content_delivered = True
+                         elif self._message_id:
+                             # Either the mid-stream edit didn't run (no
+                             # visible update this tick) OR the adapter needs
+@@ -1267,8 +1304,17 @@ class GatewayStreamConsumer:
+                     # old preview follows.  Ported from
+                     # openclaw/openclaw#72038.  Gated by config so the
+                     # legacy edit-in-place path stays the default.
++                    #
++                    # Skip fresh-final when the content has newlines:
++                    # multiline replies need in-place split via
++                    # edit_message(finalize=True) which edits the preview
++                    # into the first bubble and sends continuations.
++                    # fresh-send+delete races with Telegram delivery and
++                    # can make the visible preview vanish.
++                    _has_newlines = "\n" in text
+                     if (
+                         finalize
++                        and not _has_newlines
+                         and self._should_send_fresh_final()
+                         and await self._try_fresh_final(
+                             text, is_turn_final=is_turn_final,
+@@ -1401,6 +1447,7 @@ class GatewayStreamConsumer:
+                     else:
+                         self._edit_supported = False
+                     self._already_sent = True
++                    self._real_send_happened = True
+                     self._last_sent_text = text
+                     if not result.message_id:
+                         self._fallback_prefix = self._visible_prefix()
+diff --git a/tests/gateway/test_stream_consumer_multiline_split.py b/tests/gateway/test_stream_consumer_multiline_split.py
+new file mode 100644
+index 000000000..ae41dadb0
+--- /dev/null
++++ b/tests/gateway/test_stream_consumer_multiline_split.py
+@@ -0,0 +1,73 @@
++"""Regression tests for multiline Telegram-style streamed finals."""
++
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++
++import pytest
++
++from gateway.platforms.base import SendResult
++from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
++
++
++class SplitFinalAdapter:
++    MAX_MESSAGE_LENGTH = 4096
++    REQUIRES_EDIT_FINALIZE = True
++
++    def __init__(self):
++        self._split_multiline_messages = True
++        self.send = AsyncMock(return_value=SendResult(success=True, message_id="preview-1"))
++        self.edit_message = AsyncMock(return_value=SendResult(success=True, message_id="preview-1"))
++        self.delete_message = AsyncMock()
++
++    @property
++    def message_len_fn(self):
++        return len
++
++    def truncate_message(self, text, limit, len_fn=len):
++        return [text]
++
++
++@pytest.mark.asyncio
++async def test_streamed_multiline_final_uses_finalize_edit_not_fresh_send_delete():
++    adapter = SplitFinalAdapter()
++    consumer = GatewayStreamConsumer(
++        adapter,
++        "12345",
++        StreamConsumerConfig(edit_interval=0.0, cursor=""),
++    )
++
++    assert await consumer._send_or_edit("preview text") is True
++    assert consumer.message_id == "preview-1"
++
++    final = "line one\n\nline two\n\nline three"
++    assert await consumer._send_or_edit(final, finalize=True) is True
++
++    # The final must go through adapter.edit_message(finalize=True).  Telegram's
++    # edit finalizer edits the preview into the first bubble and sends the
++    # remaining bubbles as continuations.  Do not use fresh-send + delete here:
++    # that races with Telegram delivery and can make the visible preview vanish.
++    assert adapter.send.await_count == 1
++    adapter.edit_message.assert_awaited_once()
++    edit_args = adapter.edit_message.await_args
++    assert edit_args is not None
++    edit_kwargs = edit_args.kwargs
++    assert edit_kwargs["content"] == final
++    assert edit_kwargs["finalize"] is True
++    adapter.delete_message.assert_not_awaited()
++
++
++@pytest.mark.asyncio
++async def test_streamed_single_line_final_still_edits_preview():
++    adapter = SplitFinalAdapter()
++    consumer = GatewayStreamConsumer(
++        adapter,
++        "12345",
++        StreamConsumerConfig(edit_interval=0.0, cursor=""),
++    )
++
++    assert await consumer._send_or_edit("preview text") is True
++    assert await consumer._send_or_edit("single line final", finalize=True) is True
++
++    assert adapter.send.await_count == 1
++    adapter.edit_message.assert_awaited_once()
++    adapter.delete_message.assert_not_awaited()
+diff --git a/tests/gateway/test_telegram_multiline_finalize_split.py b/tests/gateway/test_telegram_multiline_finalize_split.py
+new file mode 100644
+index 000000000..03e7eae2b
+--- /dev/null
++++ b/tests/gateway/test_telegram_multiline_finalize_split.py
+@@ -0,0 +1,63 @@
++"""Tests for Telegram final edited replies splitting into natural bubbles."""
++
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++
++import pytest
++
++from gateway.config import Platform, PlatformConfig
++from gateway.platforms.base import SendResult
++
++
++def _make_adapter():
++    from gateway.platforms.telegram import TelegramAdapter
++
++    adapter = object.__new__(TelegramAdapter)
++    adapter._platform = Platform.TELEGRAM
++    adapter.config = PlatformConfig(enabled=True, token="test-token")
++    adapter._bot = SimpleNamespace(edit_message_text=AsyncMock())
++    adapter._split_multiline_messages = True
++    adapter.send = AsyncMock(side_effect=[
++        SendResult(success=True, message_id="102"),
++        SendResult(success=True, message_id="103"),
++    ])
++    return adapter
++
++
++@pytest.mark.asyncio
++async def test_finalize_edit_splits_blank_line_reply_into_bubbles():
++    adapter = _make_adapter()
++
++    result = await adapter.edit_message(
++        "12345",
++        "101",
++        "first bit\n\nsecond bit\n\nthird bit",
++        finalize=True,
++    )
++
++    assert result.success is True
++    assert result.message_id == "103"
++    assert result.continuation_message_ids == ("102", "103")
++    adapter._bot.edit_message_text.assert_awaited_once()
++    assert adapter._bot.edit_message_text.call_args.kwargs["text"] == "first bit"
++    assert adapter.send.await_count == 2
++    assert adapter.send.await_args_list[0].args[:2] == ("12345", "second bit")
++    assert adapter.send.await_args_list[0].kwargs["reply_to"] == "101"
++    assert adapter.send.await_args_list[1].args[:2] == ("12345", "third bit")
++    assert adapter.send.await_args_list[1].kwargs["reply_to"] == "102"
++
++
++@pytest.mark.asyncio
++async def test_finalize_edit_keeps_code_blocks_intact():
++    adapter = _make_adapter()
++
++    result = await adapter.edit_message(
++        "12345",
++        "101",
++        "here:\n\n```python\nprint('x')\n```\n\nthere",
++        finalize=True,
++    )
++
++    assert result.success is True
++    adapter._bot.edit_message_text.assert_awaited_once()
++    adapter.send.assert_not_awaited()

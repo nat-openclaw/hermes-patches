@@ -1,0 +1,70 @@
+diff --git a/gateway/run.py b/gateway/run.py
+index 0598dbe80..2dd8c85fe 100644
+--- a/gateway/run.py
++++ b/gateway/run.py
+@@ -340,6 +340,20 @@ def _looks_like_gateway_provider_error(text: str) -> bool:
+     return bool(_GATEWAY_PROVIDER_ERROR_SHAPE_RE.search(body))
+ 
+ 
++_GATEWAY_SILENT_FINAL_SENTINEL = "[[HERMES_SILENT_FINAL]]"
++
++
++def _is_gateway_silent_final_response(text: Any) -> bool:
++    """Return True when the model explicitly requests no final text delivery.
++
++    Gateway tools such as Photon reactions can already produce the user-facing
++    effect for a turn. The agent loop still needs a final assistant message for
++    role alternation, so it emits this exact sentinel; the gateway then drops
++    the outbound text instead of sending a junk fallback like "ok".
++    """
++    return str(text or "").strip() == _GATEWAY_SILENT_FINAL_SENTINEL
++
++
+ def _sanitize_gateway_final_response(platform: Any, text: str) -> str:
+     """Sanitize final gateway replies before sending them to high-noise chats.
+ 
+@@ -349,6 +363,8 @@ def _sanitize_gateway_final_response(platform: Any, text: str) -> str:
+     """
+     if not text:
+         return text
++    if _is_gateway_silent_final_response(text):
++        return ""
+     if _gateway_platform_value(platform) != "telegram":
+         return text
+ 
+@@ -7991,6 +8007,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
+ 
+         # Build the context prompt to inject
+         context_prompt = build_session_context_prompt(context, redact_pii=_redact_pii)
++        if _gateway_platform_value(source.platform) == "photon":
++            context_prompt += (
++                "\n\n[Photon note: If you use photon_react to send a reaction "
++                "and the user does not need a text reply, make your final "
++                f"response exactly {_GATEWAY_SILENT_FINAL_SENTINEL}. The gateway "
++                "will suppress that sentinel and send no message bubble.]"
++            )
+         
+         # If the previous session expired and was auto-reset, prepend a notice
+         # so the agent knows this is a fresh conversation (not an intentional /reset).
+diff --git a/tests/gateway/test_telegram_noise_filter.py b/tests/gateway/test_telegram_noise_filter.py
+index b5cbf820b..3697ee066 100644
+--- a/tests/gateway/test_telegram_noise_filter.py
++++ b/tests/gateway/test_telegram_noise_filter.py
+@@ -2,6 +2,7 @@
+ 
+ from gateway.config import Platform
+ from gateway.run import (
++    _GATEWAY_SILENT_FINAL_SENTINEL,
+     _prepare_gateway_status_message,
+     _sanitize_gateway_final_response,
+ )
+@@ -81,3 +82,9 @@ def test_telegram_final_response_keeps_normal_answers():
+     answer = "Here is the clean summary you asked for."
+ 
+     assert _sanitize_gateway_final_response(Platform.TELEGRAM, answer) == answer
++
++
++def test_silent_final_sentinel_suppresses_gateway_delivery_for_any_platform():
++    """Reaction-only turns should be able to end without a text bubble."""
++    assert _sanitize_gateway_final_response("photon", _GATEWAY_SILENT_FINAL_SENTINEL) == ""
++    assert _sanitize_gateway_final_response(Platform.TELEGRAM, _GATEWAY_SILENT_FINAL_SENTINEL) == ""

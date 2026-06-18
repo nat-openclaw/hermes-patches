@@ -1,0 +1,395 @@
+diff --git a/plugins/platforms/photon/sidecar/index.mjs b/plugins/platforms/photon/sidecar/index.mjs
+index d1c44d7c5..f127188b4 100644
+--- a/plugins/platforms/photon/sidecar/index.mjs
++++ b/plugins/platforms/photon/sidecar/index.mjs
+@@ -70,7 +70,7 @@ if (!projectId || !projectSecret || !sharedToken) {
+
+ // Lazy-load spectrum-ts so a missing install fails with a clear message
+ // instead of a cryptic module-resolution error during import.
+-let Spectrum, imessage, attachment, voice, spectrumText, spectrumTyping;
++let Spectrum, imessage, attachment, voice, spectrumText, spectrumTyping, richLink, reaction, reply;
+ try {
+   ({
+     Spectrum,
+@@ -78,6 +78,9 @@ try {
+     voice,
+     text: spectrumText,
+     typing: spectrumTyping,
++    richLink,
++    reaction,
++    reply,
+   } = await import("spectrum-ts"));
+   ({ imessage } = await import("spectrum-ts/providers/imessage"));
+ } catch (e) {
+@@ -103,6 +106,33 @@ const app = await Spectrum({
+ let consumerRes = null;
+ let consumerWaiters = [];
+ const knownSpaces = new Map();
++const knownMessages = new Map();
++
++// Recent message cache for reaction support (last 50 messages per space).
++const MAX_RECENT_MESSAGES = 50;
++const recentMessages = new Map(); // spaceId -> [event, ...]
++
++function rememberRecentMessage(event) {
++  if (!event || !event.space || !event.messageId) return;
++  const keys = new Set();
++  const spaceId = event.space.id;
++  const phone = event.space.phone || phoneTargetFromSpaceId(spaceId);
++  if (spaceId) keys.add(spaceId);
++  if (phone) {
++    keys.add(phone);
++    keys.add(`any;-;${phone}`);
++  }
++  for (const key of keys) {
++    if (!recentMessages.has(key)) {
++      recentMessages.set(key, []);
++    }
++    const msgs = recentMessages.get(key);
++    msgs.unshift(event); // newest first
++    if (msgs.length > MAX_RECENT_MESSAGES) {
++      msgs.length = MAX_RECENT_MESSAGES;
++    }
++  }
++}
+
+ function rememberKnownSpace(id, space) {
+   if (!id || typeof id !== "string" || !space) return;
+@@ -114,6 +144,84 @@ function rememberKnownSpace(id, space) {
+   }
+ }
+
++function rememberKnownMessage(message) {
++  const id = message?.id;
++  if (!id || typeof id !== "string") return;
++  if (knownMessages.has(id)) knownMessages.delete(id);
++  knownMessages.set(id, message);
++  if (knownMessages.size > MAX_RECENT_MESSAGES * 4) {
++    const oldest = knownMessages.keys().next().value;
++    if (oldest) knownMessages.delete(oldest);
++  }
++}
++
++function latestRecentMessage(spaceId) {
++  if (!spaceId || typeof spaceId !== "string") return null;
++  const direct = recentMessages.get(spaceId);
++  if (direct && direct.length) return direct[0];
++  const phoneTarget = phoneTargetFromSpaceId(spaceId);
++  if (phoneTarget) {
++    for (const key of [phoneTarget, `any;-;${phoneTarget}`]) {
++      const msgs = recentMessages.get(key);
++      if (msgs && msgs.length) return msgs[0];
++    }
++  }
++  for (const event of recentMessages.values()) {
++    const match = event.find((msg) => {
++      const eventSpaceId = msg?.space?.id;
++      const eventPhone = msg?.space?.phone;
++      return eventSpaceId === spaceId || (phoneTarget && eventPhone === phoneTarget);
++    });
++    if (match) return match;
++  }
++  return null;
++}
++
++async function resolveMessage(space, messageId, spaceId = null) {
++  if (!messageId || typeof messageId !== "string") return null;
++  const normalizedId = messageId.trim().toLowerCase();
++  if (["latest", "last", "recent"].includes(normalizedId)) {
++    const latest = latestRecentMessage(spaceId || space?.id);
++    if (latest?.messageId) {
++      messageId = latest.messageId;
++    } else {
++      return null;
++    }
++  }
++  const cached = knownMessages.get(messageId);
++  if (cached) return cached;
++  if (space && typeof space.getMessage === "function") {
++    try {
++      const message = await space.getMessage(messageId);
++      rememberKnownMessage(message);
++      return message;
++    } catch (e) {
++      console.error(`photon-sidecar: failed to resolve message ${messageId}: ${String(e)}`);
++    }
++  }
++  return null;
++}
++
++function normalizeReactionType(reactionType) {
++  const raw = String(reactionType || "").trim();
++  const map = {
++    love: "❤️",
++    heart: "❤️",
++    like: "👍",
++    thumbs_up: "👍",
++    thumbsUp: "👍",
++    dislike: "👎",
++    thumbs_down: "👎",
++    thumbsDown: "👎",
++    laugh: "😂",
++    haha: "😂",
++    emphasize: "‼️",
++    exclaim: "‼️",
++    question: "❓",
++  };
++  return map[raw] || raw;
++}
++
+ function phoneTargetFromSpaceId(spaceId) {
+   if (typeof spaceId !== "string") return null;
+   if (E164_RE.test(spaceId)) return spaceId;
+@@ -129,6 +237,7 @@ function rememberInboundSpace(space, message) {
+     const phone = phoneTargetFromSpaceId(id);
+     if (phone) rememberKnownSpace(phone, space);
+   }
++  rememberKnownMessage(message);
+ }
+
+ function waitForConsumer() {
+@@ -216,6 +325,30 @@ async function normalizeBinaryContent(content) {
+   return meta;
+ }
+
++async function normalizeRichLink(content) {
++  // spectrum-ts rich link content has accessors: url, title(), summary(), cover()
++  // Serialize them so the Python adapter can format a preview.
++  const meta = {
++    type: "richlink",
++    url: "",
++    title: "",
++    summary: "",
++    cover: null,
++  };
++  try {
++    if (typeof content.url === "string") meta.url = content.url;
++    if (typeof content.title === "function") meta.title = (await content.title()) || "";
++    else if (typeof content.title === "string") meta.title = content.title;
++    if (typeof content.summary === "function") meta.summary = (await content.summary()) || "";
++    else if (typeof content.summary === "string") meta.summary = content.summary;
++    if (typeof content.cover === "function") meta.cover = (await content.cover()) || null;
++    else if (typeof content.cover === "string") meta.cover = content.cover;
++  } catch (e) {
++    console.error("photon-sidecar: failed to normalize richlink: " + String(e));
++  }
++  return meta;
++}
++
+ async function normalizeContent(content) {
+   if (!content || typeof content !== "object") {
+     return { type: "unknown" };
+@@ -226,6 +359,16 @@ async function normalizeContent(content) {
+   if (content.type === "attachment" || content.type === "voice") {
+     return await normalizeBinaryContent(content);
+   }
++  if (content.type === "richlink") {
++    return await normalizeRichLink(content);
++  }
++  if (content.type === "reaction") {
++    return {
++      type: "reaction",
++      reaction: content.reaction || "",
++      targetId: content.target?.id || null,
++    };
++  }
+   return { type: content.type || "unknown" };
+ }
+
+@@ -233,6 +376,7 @@ async function normalizeEvent(space, message) {
+   try {
+     const msgSpace = message.space || {};
+     const ts = message.timestamp;
++    const replyTo = message.replyTo?.id || null;
+     return {
+       messageId: message.id ?? null,
+       platform: message.platform || space.__platform || "iMessage",
+@@ -244,6 +388,7 @@ async function normalizeEvent(space, message) {
+       },
+       sender: { id: message.sender ? message.sender.id : null },
+       content: await normalizeContent(message.content),
++      replyTo,
+       timestamp:
+         ts instanceof Date ? ts.toISOString() : ts ? String(ts) : null,
+     };
+@@ -272,6 +417,7 @@ async function normalizeEvent(space, message) {
+         rememberInboundSpace(space, message);
+         const event = await normalizeEvent(space, message);
+         if (!event) continue;
++        rememberRecentMessage(event);
+         await deliver(JSON.stringify(event));
+       }
+       console.error("photon-sidecar: inbound stream ended — re-subscribing");
+@@ -327,13 +473,20 @@ function badRequest(res, msg) {
+   res.end(JSON.stringify({ ok: false, error: msg }));
+ }
+
+-function serverError(res) {
++function publicErrorMessage(e) {
++  const msg = String(e?.message || e || "internal sidecar error");
++  if (msg.includes("Target not allowed")) return "target not allowed for this Photon project";
++  if (msg.includes("Received HTTP status code 502")) return "Photon upstream 502";
++  if (msg.includes("Received HTTP status code 503")) return "Photon upstream 503";
++  if (msg.includes("Received HTTP status code 504")) return "Photon upstream 504";
++  if (msg.includes("unable to resolve space id")) return msg;
++  return "internal sidecar error";
++}
++
++function serverError(res, e) {
+   res.statusCode = 500;
+   res.setHeader("Content-Type", "application/json");
+-  // Don't leak stack traces or raw exception text to the caller — even
+-  // though we listen on loopback, the supervisor logs the real error
+-  // and the client only needs a generic failure signal.
+-  res.end(JSON.stringify({ ok: false, error: "internal sidecar error" }));
++  res.end(JSON.stringify({ ok: false, error: publicErrorMessage(e) }));
+ }
+
+ function ok(res, data) {
+@@ -380,17 +533,18 @@ async function resolveSpace(spaceId) {
+   if (cached) return cached;
+
+   const phoneTarget = phoneTargetFromSpaceId(spaceId);
+-  // A bare E.164 phone number addresses a DM. Resolve the user, then the (DM)
+-  // space — `imessage(app).user(phone)` -> `im.space(user)` — so callers can
+-  // pass just "+1..." (e.g. PHOTON_HOME_CHANNEL for cron delivery) instead of
+-  // an opaque inbound space id. Photon also represents DM chat ids as
+-  // `any;-;+1...`; normalize those through the same path so replies to inbound
+-  // DMs still resolve after Python stores the inbound `space.id`.
++  // A bare E.164 phone number addresses a DM. spectrum-ts 3.x exposes spaces
++  // via `im.space.get(id)` / `im.space.create(users)` — not `im.space(user)`.
++  // Normalize bare "+1..." (e.g. PHOTON_HOME_CHANNEL) and Photon DM guids
++  // (`any;-;+1...`) through the same dm chat id so outbound send/typing works
++  // even when the inbound cache was cold.
+   if (phoneTarget && imessage) {
+     try {
+       const im = imessage(app);
+-      const user = await im.user(phoneTarget);
+-      const space = await im.space(user);
++      const dmId = DM_CHAT_GUID_RE.test(spaceId)
++        ? spaceId
++        : `any;-;${phoneTarget}`;
++      const space = await im.space.get(dmId);
+       rememberKnownSpace(spaceId, space);
+       rememberKnownSpace(phoneTarget, space);
+       rememberKnownSpace(space?.id, space);
+@@ -428,6 +582,26 @@ const server = http.createServer(async (req, res) => {
+   if (req.method === "GET" && req.url === "/inbound") {
+     return handleInbound(req, res);
+   }
++  // Recent messages cache (for reaction support).
++  if (req.method === "GET" && req.url.startsWith("/recent-messages")) {
++    const urlParts = req.url.split("?");
++    const params = urlParts[1] ? Object.fromEntries(new URLSearchParams(urlParts[1])) : {};
++    const spaceId = params.spaceId;
++    const limit = parseInt(params.limit || "10", 10);
++
++    if (spaceId) {
++      const latest = latestRecentMessage(spaceId);
++      const msgs = latest ? [latest, ...((recentMessages.get(spaceId) || []).filter((msg) => msg.messageId !== latest.messageId))] : [];
++      return ok(res, { messages: msgs.slice(0, limit) });
++    } else {
++      // Return all spaces with their recent messages
++      const allMessages = {};
++      for (const [sid, msgs] of recentMessages.entries()) {
++        allMessages[sid] = msgs.slice(0, limit);
++      }
++      return ok(res, { messages: allMessages });
++    }
++  }
+   if (req.method !== "POST") {
+     res.statusCode = 405;
+     return res.end();
+@@ -451,6 +625,68 @@ const server = http.createServer(async (req, res) => {
+       const result = await space.send(spectrumText(text));
+       return ok(res, { messageId: result?.id || null });
+     }
++    if (req.url === "/reply") {
++      const { spaceId, text, replyToMessageId } = body || {};
++      if (!spaceId || typeof text !== "string" || !replyToMessageId) {
++        return badRequest(res, "spaceId, text, and replyToMessageId are required");
++      }
++      const space = await resolveSpace(spaceId);
++      // spectrum-ts reply() requires a real Message object. Recent spectrum-ts
++      // versions reject minimal {id, space} handles with "reply target must be
++      // a Message". If the message is no longer resolvable, downgrade to a
++      // fresh send so outbound delivery still works.
++      const targetMessage = await resolveMessage(space, replyToMessageId);
++      const result = targetMessage
++        ? await space.send(reply(spectrumText(text), targetMessage))
++        : await space.send(spectrumText(text));
++      return ok(res, { messageId: result?.id || null, downgraded: !targetMessage });
++    }
++    if (req.url === "/react") {
++      const { spaceId, reactionType, targetMessageId } = body || {};
++      if (!spaceId || typeof reactionType !== "string" || !targetMessageId) {
++        return badRequest(res, "spaceId, reactionType, and targetMessageId are required");
++      }
++      // For tapbacks, prefer the cached target Message. It already carries the
++      // correct Space, while resolving an opaque iMessage DM/group id can fail
++      // after reconnects and produce a misleading "internal sidecar error".
++      let targetMessage = await resolveMessage(null, targetMessageId, spaceId);
++      let space = targetMessage?.space || null;
++      if (!targetMessage || !space || typeof space.send !== "function") {
++        try {
++          space = await resolveSpace(spaceId);
++        } catch (e) {
++          res.statusCode = 404;
++          res.setHeader("Content-Type", "application/json");
++          return res.end(JSON.stringify({ ok: false, error: `target message space not found: ${String(e?.message || e)}` }));
++        }
++        targetMessage = await resolveMessage(space, targetMessageId, spaceId);
++      }
++      if (!targetMessage) {
++        res.statusCode = 404;
++        res.setHeader("Content-Type", "application/json");
++        return res.end(JSON.stringify({ ok: false, error: "target message not found" }));
++      }
++      if (!space || typeof space.send !== "function") {
++        res.statusCode = 404;
++        res.setHeader("Content-Type", "application/json");
++        return res.end(JSON.stringify({ ok: false, error: "target message space not found" }));
++      }
++      const emoji = normalizeReactionType(reactionType);
++      const result = await space.send(reaction(emoji, targetMessage));
++      return ok(res, { messageId: result?.id || null, reaction: emoji });
++    }
++    if (req.url === "/send-richlink") {
++      const { spaceId, url, title, summary } = body || {};
++      if (!spaceId || typeof url !== "string") {
++        return badRequest(res, "spaceId and url are required");
++      }
++      const space = await resolveSpace(spaceId);
++      const opts = {};
++      if (title) opts.title = title;
++      if (summary) opts.summary = summary;
++      const result = await space.send(richLink(url, Object.keys(opts).length ? opts : undefined));
++      return ok(res, { messageId: result?.id || null });
++    }
+     if (req.url === "/send-attachment") {
+       const { spaceId, path, name, mimeType, caption, kind } =
+         body || {};
+@@ -504,9 +740,7 @@ const server = http.createServer(async (req, res) => {
+       "photon-sidecar: handler error: " +
+         (e && e.stack ? e.stack : String(e))
+     );
+-    // serverError() intentionally returns a generic message — see its
+-    // body for the rationale.
+-    return serverError(res);
++    return serverError(res, e);
+   }
+ });
+
+diff --git a/plugins/platforms/photon/sidecar/package.json b/plugins/platforms/photon/sidecar/package.json
+index 522335e46..e5c9cf3b3 100644
+--- a/plugins/platforms/photon/sidecar/package.json
++++ b/plugins/platforms/photon/sidecar/package.json
+@@ -12,7 +12,7 @@
+     "node": ">=18.17"
+   },
+   "dependencies": {
+-    "spectrum-ts": "^1.18.0"
++    "spectrum-ts": "^3.1.0"
+   },
+   "overrides": {
+     "protobufjs": "8.6.1",

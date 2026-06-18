@@ -1,0 +1,149 @@
+diff --git a/plugins/platforms/photon/adapter.py b/plugins/platforms/photon/adapter.py
+index 968cf62..11ba2c4 100644
+--- a/plugins/platforms/photon/adapter.py
++++ b/plugins/platforms/photon/adapter.py
+@@ -608,6 +608,17 @@ class PhotonAdapter(BasePlatformAdapter):
+             text = f"[Photon content type not handled: {ctype}]"
+             mtype = MessageType.TEXT
+ 
++        # Handle reply context — prepend a marker if this is a reply.
++        reply_to_id = event.get("replyTo")
++        if reply_to_id:
++            text = f"[Reply to {reply_to_id}]\n{text}"
++
++        # Handle reactions — surface as a text marker for the agent.
++        if ctype == "reaction":
++            reaction_type = content.get("reaction") or "unknown"
++            target_id = content.get("targetId") or "unknown"
++            text = f"[Reaction: {reaction_type} to message {target_id}]"
++
+         # Group-mention gating (parity with BlueBubbles). In group chats with
+         # require_mention enabled, drop messages that don't hit a wake word;
+         # strip the leading wake word from the ones that do. DMs are never
+@@ -638,6 +649,7 @@ class PhotonAdapter(BasePlatformAdapter):
+             media_urls=media_urls,
+             media_types=media_types,
+         )
++        logger.debug(f"[photon] MessageEvent created: message_id={message_event.message_id}, event messageId={event.get('messageId')}")
+         await self.handle_message(message_event)
+ 
+     # -- Sidecar lifecycle -------------------------------------------------
+@@ -704,7 +716,18 @@ class PhotonAdapter(BasePlatformAdapter):
+                 line = await loop.run_in_executor(None, stdout.readline)
+                 if not line:
+                     break
+-                logger.info("[photon-sidecar] %s", line.decode("utf-8", "replace").rstrip())
++                text = line.decode("utf-8", "replace").rstrip()
++                if (
++                    "[spectrum.stream] stream interrupted; reconnecting" in text
++                    or "[spectrum.stream] stream persistently failing; still retrying" in text
++                    or "RetryableStreamError: Live stream ended" in text
++                    or "at consumeLive" in text
++                    or "at async run" in text
++                    or "at process.processTicksAndRejections" in text
++                ):
++                    logger.debug("[photon-sidecar] %s", text)
++                else:
++                    logger.info("[photon-sidecar] %s", text)
+         except Exception as e:  # pragma: no cover - defensive
+             logger.warning("[photon-sidecar] supervisor exited: %s", e)
+ 
+@@ -760,7 +783,20 @@ class PhotonAdapter(BasePlatformAdapter):
+         for idx, chunk in enumerate(chunks):
+             if idx and self._send_chunk_delay_seconds:
+                 await asyncio.sleep(self._send_chunk_delay_seconds)
+-            result = await self._sidecar_send(chat_id, chunk)
++            # If reply_to is set, attach every chunk to the original inbound
++            # message. iMessage cannot edit/merge bubbles, so multi-bubble
++            # responses should all stay threaded to the user's message instead
++            # of leaving continuation chunks floating as fresh messages.
++            if reply_to:
++                result = await self._sidecar_reply(chat_id, chunk, reply_to)
++                if not result.success:
++                    logger.warning(
++                        "[photon] threaded reply failed, sending fresh message: %s",
++                        result.error,
++                    )
++                    result = await self._sidecar_send(chat_id, chunk)
++            else:
++                result = await self._sidecar_send(chat_id, chunk)
+             if not result.success:
+                 return result
+             last_result = result
+@@ -997,6 +1033,76 @@ class PhotonAdapter(BasePlatformAdapter):
+             return SendResult(success=False, error=str(e))
+         return SendResult(success=True, message_id=data.get("messageId"))
+ 
++    async def _sidecar_reply(
++        self, space_id: str, text: str, reply_to_message_id: str,
++    ) -> SendResult:
++        """POST to the sidecar's /reply endpoint for threaded replies."""
++        if len(text) > self.MAX_MESSAGE_LENGTH:
++            logger.warning(
++                "[photon] truncating reply from %d to %d chars",
++                len(text), self.MAX_MESSAGE_LENGTH,
++            )
++            text = text[: self.MAX_MESSAGE_LENGTH]
++        body: Dict[str, Any] = {
++            "spaceId": space_id,
++            "text": text,
++            "replyToMessageId": reply_to_message_id,
++        }
++        try:
++            data = await self._sidecar_call("/reply", body)
++        except Exception as e:
++            return SendResult(success=False, error=str(e))
++        return SendResult(success=True, message_id=data.get("messageId"))
++
++    async def send_reaction(
++        self,
++        chat_id: str,
++        target_message_id: str,
++        reaction_type: str,
++        metadata: Optional[Dict[str, Any]] = None,
++    ) -> SendResult:
++        """Send a tapback reaction to a message.
++
++        reaction_type should be one of: "love", "like", "dislike", "laugh",
++        "emphasize", "question" (iMessage tapbacks).
++        """
++        body: Dict[str, Any] = {
++            "spaceId": chat_id,
++            "reactionType": reaction_type,
++            "targetMessageId": target_message_id,
++        }
++        try:
++            data = await self._sidecar_call("/react", body)
++        except Exception as e:
++            return SendResult(success=False, error=str(e))
++        message_id = data.get("messageId")
++        if not message_id:
++            return SendResult(success=False, error=f"reaction not delivered: {data}")
++        return SendResult(success=True, message_id=message_id)
++
++    async def send_rich_link(
++        self,
++        chat_id: str,
++        url: str,
++        title: Optional[str] = None,
++        summary: Optional[str] = None,
++        metadata: Optional[Dict[str, Any]] = None,
++    ) -> SendResult:
++        """Send a rich link preview card."""
++        body: Dict[str, Any] = {
++            "spaceId": chat_id,
++            "url": url,
++        }
++        if title:
++            body["title"] = title
++        if summary:
++            body["summary"] = summary
++        try:
++            data = await self._sidecar_call("/send-richlink", body)
++        except Exception as e:
++            return SendResult(success=False, error=str(e))
++        return SendResult(success=True, message_id=data.get("messageId"))
++
+     async def _sidecar_send_attachment(
+         self,
+         space_id: str,

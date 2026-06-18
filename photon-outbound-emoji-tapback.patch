@@ -1,0 +1,57 @@
+diff --git a/plugins/platforms/photon/adapter.py b/plugins/platforms/photon/adapter.py
+index 78902234b..621b9e365 100644
+--- a/plugins/platforms/photon/adapter.py
++++ b/plugins/platforms/photon/adapter.py
+@@ -80,5 +80,30 @@ _MAX_MESSAGE_LENGTH = 8000
+ _DEFAULT_SEND_CHUNK_DELAY_SECONDS = 0.35
+ 
++# Leading-emoji → tapback mapping for outbound messages.  When the agent's
++# reply starts with one of these emojis and we have a reply_to target, the
++# emoji is sent as an iMessage tapback reaction and stripped from the text.
++_OUTBOUND_EMOJI_TO_REACTION = {
++    "\u2764\ufe0f": "love", "\u2764": "love",      # ❤️ ❤
++    "\U0001f9e1": "love",   # 🧡
++    "\U0001f49b": "love",   # 💛
++    "\U0001f49a": "love",   # 💚
++    "\U0001f499": "love",   # 💙
++    "\U0001f44d": "like",   # 👍
++    "\U0001f44e": "dislike", # 👎
++    "\U0001f602": "laugh",  # 😂
++    "\U0001f604": "laugh",  # 😄
++    "\U0001f605": "laugh",  # 😅
++    "\U0001f923": "laugh",  # 🤣
++    "\U0001f622": "emphasize", # 😢
++    "\U0001f62d": "emphasize", # 😭
++    "\U0001f60a": "emphasize", # 😊
++    "\U0001f914": "question", # 🤔
++}
++# Sort longest-first so ❤️ matches before ❤.
++_OUTBOUND_EMOJI_SORTED = sorted(
++    _OUTBOUND_EMOJI_TO_REACTION.items(), key=lambda x: -len(x[0])
++)
++
+ # Dedup parameters — the gRPC stream is at-least-once, and a sidecar
+ # reconnect can replay, so keep at least 1k ids for ~48h.
+ _DEDUP_MAX_SIZE = 4000
+@@ -825,5 +850,21 @@ class PhotonAdapter(BasePlatformAdapter):
+     ) -> SendResult:
+         formatted = self.format_message(content)
++
++        # Leading-emoji → tapback interception.  If the outbound message
++        # starts with a recognized emoji and we're replying to a user
++        # message, send the emoji as a tapback reaction and strip it from
++        # the text so the user sees a reaction + a clean message bubble.
++        if reply_to and formatted:
++            _pre = formatted.lstrip()
++            for _emoji, _reaction in _OUTBOUND_EMOJI_SORTED:
++                if _pre.startswith(_emoji):
++                    await self.send_reaction(chat_id, reply_to, _reaction)
++                    formatted = _pre[len(_emoji):].lstrip()
++                    break
++
++        if not formatted.strip():
++            return SendResult(success=True)
++
+         chunks = self._split_text(formatted, raw_content=content)
+         last_result: Optional[SendResult] = None
+         message_ids: List[str] = []

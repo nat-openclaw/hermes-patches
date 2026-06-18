@@ -1,0 +1,454 @@
+diff --git a/plugins/platforms/photon/adapter.py b/plugins/platforms/photon/adapter.py
+index 78902234b..28550e75e 100644
+--- a/plugins/platforms/photon/adapter.py
++++ b/plugins/platforms/photon/adapter.py
+@@ -76,6 +76,7 @@ _DEFAULT_SIDECAR_BIND = "127.0.0.1"
+ # limit, but the underlying iMessage protocol limits practical message
+ # size to ~16 KB.  Keep a conservative cap that matches BlueBubbles.
+ _MAX_MESSAGE_LENGTH = 8000
++_DEFAULT_SEND_CHUNK_DELAY_SECONDS = 0.35
+ 
+ # Dedup parameters — the gRPC stream is at-least-once, and a sidecar
+ # reconnect can replay, so keep at least 1k ids for ~48h.
+@@ -104,6 +105,70 @@ def _coerce_port(value: Any, default: int) -> int:
+         return default
+ 
+ 
++def _coerce_bool(value: Any, default: bool = False) -> bool:
++    if value is None:
++        return default
++    if isinstance(value, bool):
++        return value
++    text = str(value).strip().lower()
++    if not text:
++        return default
++    return text in {"1", "true", "yes", "on"}
++
++
++def _coerce_float(value: Any, default: float) -> float:
++    try:
++        return float(value)
++    except (TypeError, ValueError):
++        return default
++
++
++def _first_richlink_value(content: Dict[str, Any], keys: set[str]) -> str:
++    """Return the first readable richlink value matching one of *keys*.
++
++    Spectrum richlink payloads can nest link-preview data differently across
++    senders, so walk the small inbound JSON object instead of depending on a
++    single SDK shape.
++    """
++    stack: List[Any] = [content]
++    seen: set[int] = set()
++    while stack:
++        item = stack.pop(0)
++        if id(item) in seen:
++            continue
++        seen.add(id(item))
++        if isinstance(item, dict):
++            for key, value in item.items():
++                normalized = str(key).lower().replace("_", "")
++                if normalized in keys and isinstance(value, str) and value.strip():
++                    return value.strip()
++            stack.extend(item.values())
++        elif isinstance(item, list):
++            stack.extend(item)
++    return ""
++
++
++def _format_richlink_text(content: Dict[str, Any]) -> str:
++    url = _first_richlink_value(
++        content,
++        {"url", "uri", "href", "link", "canonicalurl", "originalurl"},
++    )
++    title = _first_richlink_value(content, {"title", "name"})
++    summary = _first_richlink_value(
++        content,
++        {"subtitle", "summary", "description", "text", "body"},
++    )
++
++    parts: List[str] = []
++    if title:
++        parts.append(title)
++    if summary and summary not in parts:
++        parts.append(summary)
++    if url and url not in parts:
++        parts.append(url)
++    return "\n".join(parts) or "[Photon rich link received]"
++
++
+ def check_requirements() -> bool:
+     """Return True when both Python deps and the Node sidecar are available."""
+     if not HTTPX_AVAILABLE:
+@@ -198,6 +263,21 @@ class PhotonAdapter(BasePlatformAdapter):
+             os.getenv("PHOTON_SIDECAR_AUTOSTART", "true")
+         ).lower() not in ("0", "false", "no")
+         self._node_bin = os.getenv("PHOTON_NODE_BIN") or shutil.which("node") or "node"
++        self._split_multiline_messages = _coerce_bool(
++            extra.get("split_multiline_messages")
++            if "split_multiline_messages" in extra
++            else os.getenv("PHOTON_SPLIT_MULTILINE_MESSAGES"),
++            False,
++        )
++        self._send_chunk_delay_seconds = max(
++            0.0,
++            _coerce_float(
++                extra.get("send_chunk_delay_seconds")
++                if "send_chunk_delay_seconds" in extra
++                else os.getenv("PHOTON_SEND_CHUNK_DELAY_SECONDS"),
++                _DEFAULT_SEND_CHUNK_DELAY_SECONDS,
++            ),
++        )
+ 
+         # Runtime state
+         self._sidecar_proc: Optional[subprocess.Popen] = None
+@@ -483,6 +563,9 @@ class PhotonAdapter(BasePlatformAdapter):
+         if ctype == "text":
+             text = content.get("text") or ""
+             mtype = MessageType.TEXT
++        elif ctype == "richlink":
++            text = _format_richlink_text(content)
++            mtype = MessageType.TEXT
+         elif ctype in {"attachment", "voice"}:
+             is_voice = ctype == "voice"
+             name = content.get("name") or ("voice" if is_voice else "(unnamed)")
+@@ -663,7 +746,50 @@ class PhotonAdapter(BasePlatformAdapter):
+         reply_to: Optional[str] = None,
+         metadata: Optional[Dict[str, Any]] = None,
+     ) -> SendResult:
+-        return await self._sidecar_send(chat_id, self.format_message(content))
++        formatted = self.format_message(content)
++        chunks = self._split_text(formatted, raw_content=content)
++        last_result: Optional[SendResult] = None
++        message_ids: List[str] = []
++
++        for idx, chunk in enumerate(chunks):
++            if idx and self._send_chunk_delay_seconds:
++                await asyncio.sleep(self._send_chunk_delay_seconds)
++            result = await self._sidecar_send(chat_id, chunk)
++            if not result.success:
++                return result
++            last_result = result
++            if result.message_id:
++                message_ids.append(result.message_id)
++
++        if last_result is None:
++            return SendResult(success=True)
++        if len(message_ids) > 1:
++            return SendResult(
++                success=True,
++                message_id=message_ids[-1],
++                continuation_message_ids=tuple(message_ids[:-1]),
++                raw_response=last_result.raw_response,
++            )
++        return last_result
++
++    def _split_text(self, content: str, *, raw_content: Optional[str] = None) -> List[str]:
++        """Split outbound text into iMessage bubbles.
++
++        Oversized replies are always split with the shared markdown-aware
++        chunker.  When ``split_multiline_messages`` is enabled, short chatty
++        replies separated by blank lines are also delivered as separate
++        bubbles, while code blocks stay intact.
++        """
++        if not content:
++            return [content]
++        if len(content) > self.MAX_MESSAGE_LENGTH:
++            return self.truncate_message(content, self.MAX_MESSAGE_LENGTH)
++        if not self._split_multiline_messages:
++            return [content]
++        if "```" in (raw_content or content):
++            return [content]
++        chunks = [part.strip() for part in re.split(r"\n\s*\n+", content) if part.strip()]
++        return chunks or [content]
+ 
+     # -- Outbound media (parity with the BlueBubbles iMessage channel) -----
+     #
+@@ -1046,7 +1172,8 @@ async def _standalone_send(
+         (pconfig.extra or {}).get("sidecar_port") or os.getenv("PHOTON_SIDECAR_PORT"),
+         _DEFAULT_SIDECAR_PORT,
+     )
+-    token = os.getenv("PHOTON_SIDECAR_TOKEN")
++    extra = pconfig.extra or {}
++    token = extra.get("sidecar_token") or os.getenv("PHOTON_SIDECAR_TOKEN")
+     if not token:
+         return {
+             "error": (
+diff --git a/tests/plugins/platforms/photon/test_inbound.py b/tests/plugins/platforms/photon/test_inbound.py
+index 7b8c39723..fb4ea1997 100644
+--- a/tests/plugins/platforms/photon/test_inbound.py
++++ b/tests/plugins/platforms/photon/test_inbound.py
+@@ -74,7 +74,7 @@ async def test_dispatch_group_type(monkeypatch: pytest.MonkeyPatch) -> None:
+     event = {
+         "messageId": "spc-msg-grp",
+         "space": {"id": "group-guid-xyz", "type": "group", "phone": None},
+-        "sender": {"id": "+15551234567"},
++        "sender": {"id": "+155****4567"},
+         "content": {"type": "text", "text": "hi group"},
+         "timestamp": "2026-05-14T19:06:32.000Z",
+     }
+@@ -82,6 +82,49 @@ async def test_dispatch_group_type(monkeypatch: pytest.MonkeyPatch) -> None:
+     assert captured[0].source.chat_type == "group"
+ 
+ 
++@pytest.mark.asyncio
++async def test_dispatch_richlink_extracts_preview_text(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    adapter = _make_adapter(monkeypatch)
++    captured = _capture(adapter, monkeypatch)
++
++    event = _dm_event("unused", msg_id="spc-msg-richlink")
++    event["content"] = {
++        "type": "richlink",
++        "preview": {
++            "title": "Example title",
++            "description": "Example description",
++            "url": "https://example.com/path",
++        },
++    }
++
++    await adapter._dispatch_inbound(event)
++
++    assert len(captured) == 1
++    ev = captured[0]
++    assert ev.message_type == MessageType.TEXT
++    assert ev.text == "Example title\nExample description\nhttps://example.com/path"
++
++
++@pytest.mark.asyncio
++async def test_dispatch_richlink_preserves_url_without_title(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    adapter = _make_adapter(monkeypatch)
++    captured = _capture(adapter, monkeypatch)
++
++    event = _dm_event("unused", msg_id="spc-msg-richlink-url")
++    event["content"] = {
++        "type": "richlink",
++        "payload": {"link": "https://example.org/only-url"},
++    }
++
++    await adapter._dispatch_inbound(event)
++
++    assert captured[0].text == "https://example.org/only-url"
++
++
+ # A real 1x1 transparent PNG (passes base.py's _looks_like_image magic check).
+ _PNG_1X1_B64 = (
+     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYPhf"
+diff --git a/tests/plugins/platforms/photon/test_outbound_media.py b/tests/plugins/platforms/photon/test_outbound_media.py
+index 09d4402a1..a9c9a69d1 100644
+--- a/tests/plugins/platforms/photon/test_outbound_media.py
++++ b/tests/plugins/platforms/photon/test_outbound_media.py
+@@ -32,7 +32,7 @@ def _capture_sidecar(adapter: PhotonAdapter) -> List[Tuple[str, Dict[str, Any]]]
+ 
+     async def _fake_call(path: str, body: Dict[str, Any]) -> Dict[str, Any]:
+         calls.append((path, body))
+-        return {"ok": True, "messageId": "msg-123"}
++        return {"ok": True, "messageId": f"msg-{len(calls)}"}
+ 
+     adapter._sidecar_call = _fake_call  # type: ignore[assignment]
+     return calls
+@@ -67,7 +67,7 @@ async def test_send_image_file_hits_attachment_endpoint(
+     )
+ 
+     assert result.success is True
+-    assert result.message_id == "msg-123"
++    assert result.message_id == "msg-1"
+     assert len(calls) == 1
+     path, body = calls[0]
+     assert path == "/send-attachment"
+@@ -182,6 +182,52 @@ async def test_send_image_url_fetch_failure_falls_back_to_text(
+     assert "https://example.com/cat.jpg" in calls[0][1]["text"]
+ 
+ 
++@pytest.mark.asyncio
++async def test_send_splits_blank_line_chunks_when_enabled(
++    monkeypatch: pytest.MonkeyPatch
++) -> None:
++    monkeypatch.setenv("PHOTON_SPLIT_MULTILINE_MESSAGES", "true")
++    monkeypatch.setenv("PHOTON_SEND_CHUNK_DELAY_SECONDS", "0")
++    adapter = _make_adapter(monkeypatch)
++    calls = _capture_sidecar(adapter)
++
++    result = await adapter.send("any;-;+1", "first\n\nsecond\n\nthird")
++
++    assert result.success is True
++    assert result.message_id == "msg-3"
++    assert result.continuation_message_ids == ("msg-1", "msg-2")
++    assert [body["text"] for _, body in calls] == ["first", "second", "third"]
++
++
++@pytest.mark.asyncio
++async def test_send_keeps_blank_lines_together_by_default(
++    monkeypatch: pytest.MonkeyPatch
++) -> None:
++    monkeypatch.delenv("PHOTON_SPLIT_MULTILINE_MESSAGES", raising=False)
++    adapter = _make_adapter(monkeypatch)
++    calls = _capture_sidecar(adapter)
++
++    await adapter.send("any;-;+1", "first\n\nsecond")
++
++    assert len(calls) == 1
++    assert calls[0][1]["text"] == "first\n\nsecond"
++
++
++@pytest.mark.asyncio
++async def test_send_keeps_code_blocks_together_when_split_enabled(
++    monkeypatch: pytest.MonkeyPatch
++) -> None:
++    monkeypatch.setenv("PHOTON_SPLIT_MULTILINE_MESSAGES", "true")
++    adapter = _make_adapter(monkeypatch)
++    calls = _capture_sidecar(adapter)
++    content = "before\n\n```python\nprint('hi')\n```\n\nafter"
++
++    await adapter.send("any;-;+1", content)
++
++    assert len(calls) == 1
++    assert calls[0][1]["text"] == "before\n\nprint('hi')\n\nafter"
++
++
+ @pytest.mark.asyncio
+ async def test_send_attachment_rejects_unsafe_path(
+     monkeypatch: pytest.MonkeyPatch
+diff --git a/tests/tools/test_send_message_tool.py b/tests/tools/test_send_message_tool.py
+index d1afb6c46..0301d4c1b 100644
+--- a/tests/tools/test_send_message_tool.py
++++ b/tests/tools/test_send_message_tool.py
+@@ -2511,6 +2511,55 @@ class TestSendViaAdapterStandaloneFallback:
+         assert recorded["content"] == "done"
+         assert recorded["metadata"] == {"publish_topic": "alerts-channel"}
+ 
++    @pytest.mark.asyncio
++    async def test_live_photon_adapter_uses_standalone_sidecar_details(self, monkeypatch):
++        from gateway.config import PlatformConfig
++        from gateway.platform_registry import PlatformEntry, platform_registry
++        from tools.send_message_tool import _send_via_adapter
++
++        platform = Platform("photon")
++        recorded = {}
++
++        class Adapter:
++            _sidecar_token = "live-token"
++            _sidecar_port = 8790
++
++            async def send(self, **kwargs):
++                raise AssertionError("photon live adapter must not be reused across loops")
++
++        async def fake_send(pconfig, chat_id, message, **kwargs):
++            recorded["extra"] = pconfig.extra
++            recorded["chat_id"] = chat_id
++            recorded["message"] = message
++            return {"success": True, "message_id": "photon-msg"}
++
++        runner = SimpleNamespace(adapters={platform: Adapter()})
++        fake_gateway_run = ModuleType("gateway.run")
++        fake_gateway_run._gateway_runner_ref = lambda: runner
++        monkeypatch.setitem(sys.modules, "gateway.run", fake_gateway_run)
++
++        entry = PlatformEntry(
++            name="photon",
++            label="Photon",
++            adapter_factory=lambda cfg: None,
++            check_fn=lambda: True,
++            standalone_sender_fn=fake_send,
++        )
++        monkeypatch.setattr(platform_registry, "get", lambda name: entry if name == "photon" else None)
++
++        result = await _send_via_adapter(
++            platform,
++            PlatformConfig(enabled=True, extra={}),
++            "any;-;+155****4567",
++            "hello",
++        )
++
++        assert result == {"success": True, "message_id": "photon-msg"}
++        assert recorded["chat_id"] == "any;-;+155****4567"
++        assert recorded["message"] == "hello"
++        assert recorded["extra"]["sidecar_token"] == "live-token"
++        assert recorded["extra"]["sidecar_port"] == 8790
++
+     @pytest.mark.asyncio
+     async def test_standalone_sender_fn_called_when_no_adapter(self, monkeypatch):
+         """Registry has hook, runner ref returns None: the hook is awaited."""
+diff --git a/tools/send_message_tool.py b/tools/send_message_tool.py
+index afa473e38..39835378a 100644
+--- a/tools/send_message_tool.py
++++ b/tools/send_message_tool.py
+@@ -514,28 +514,49 @@ async def _send_via_adapter(
+     except Exception:
+         runner = None
+ 
++    live_photon_pconfig = None
++
+     if runner is not None:
+         try:
+             adapter = runner.adapters.get(platform)
+         except Exception:
+             adapter = None
+         if adapter is not None:
+-            try:
+-                metadata = {}
+-                if thread_id:
+-                    metadata["thread_id"] = thread_id
+-                if platform_name == "ntfy" and chat_id:
+-                    metadata["publish_topic"] = chat_id
+-                if not metadata:
+-                    metadata = None
+-                result = await adapter.send(chat_id=chat_id, content=chunk, metadata=metadata)
+-            except asyncio.CancelledError:
+-                raise
+-            except Exception as e:
+-                return {"error": f"Plugin platform send failed: {e}"}
+-            if result.success:
+-                return {"success": True, "message_id": result.message_id}
+-            return {"error": f"Adapter send failed: {result.error}"}
++            if platform_name == "photon":
++                # Photon keeps an httpx client on the gateway's event loop.
++                # send_message may run from the agent/tool loop, so reusing the
++                # live adapter can send and then fail with "bound to a different
++                # event loop".  Reuse only its sidecar connection details, then
++                # deliver through the standalone loopback path below.
++                try:
++                    from dataclasses import replace
++                    extra = dict(getattr(pconfig, "extra", {}) or {})
++                    token = getattr(adapter, "_sidecar_token", None)
++                    port = getattr(adapter, "_sidecar_port", None)
++                    if token:
++                        extra["sidecar_token"] = token
++                    if port:
++                        extra["sidecar_port"] = port
++                    live_photon_pconfig = replace(pconfig, extra=extra)
++                except Exception:
++                    live_photon_pconfig = pconfig
++            else:
++                try:
++                    metadata = {}
++                    if thread_id:
++                        metadata["thread_id"] = thread_id
++                    if platform_name == "ntfy" and chat_id:
++                        metadata["publish_topic"] = chat_id
++                    if not metadata:
++                        metadata = None
++                    result = await adapter.send(chat_id=chat_id, content=chunk, metadata=metadata)
++                except asyncio.CancelledError:
++                    raise
++                except Exception as e:
++                    return {"error": f"Plugin platform send failed: {e}"}
++                if result.success:
++                    return {"success": True, "message_id": result.message_id}
++                return {"error": f"Adapter send failed: {result.error}"}
+ 
+     entry = None
+     try:
+@@ -547,7 +568,7 @@ async def _send_via_adapter(
+     if entry is not None and entry.standalone_sender_fn is not None:
+         try:
+             result = await entry.standalone_sender_fn(
+-                pconfig,
++                live_photon_pconfig or pconfig,
+                 chat_id,
+                 chunk,
+                 thread_id=thread_id,

@@ -1,0 +1,41 @@
+diff --git a/agent/conversation_compression.py b/agent/conversation_compression.py
+index 913c0e25d..16b491d5a 100644
+--- a/agent/conversation_compression.py
++++ b/agent/conversation_compression.py
+@@ -494,6 +494,17 @@ def compress_context(
+     if todo_snapshot:
+         compressed.append({"role": "user", "content": todo_snapshot})
+ 
++    # Inject SOUL.md style reminder after compression so the model
++    # remembers to follow formatting rules (plain text, no markdown,
++    # no em dashes, lowercase for casual chat, etc.)
++    _soul_reminder = (
++        "[System note: Context was compressed. Remember to follow SOUL.md "
++        "style rules: plain text replies (no markdown, no code blocks, no bold), "
++        "no em dashes, lowercase for casual chat, concise and direct.]"
++    )
++    compressed.append({"role": "user", "content": _soul_reminder})
++
++
+     agent._invalidate_system_prompt()
+     new_system_prompt = agent._build_system_prompt(system_message)
+     agent._cached_system_prompt = new_system_prompt
+diff --git a/agent/system_prompt.py b/agent/system_prompt.py
+index 76f57dfcd..cd128dec4 100644
+--- a/agent/system_prompt.py
++++ b/agent/system_prompt.py
+@@ -95,6 +95,14 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None)
+             stable_parts.append(_soul_content)
+             _soul_loaded = True
+ 
++    # Reinforce critical SOUL.md style rules to improve prompt following,
++    # especially after context compression when the model may lose track.
++    stable_parts.append(
++        "CRITICAL REMINDER: Follow SOUL.md style rules strictly. "
++        "Chat replies MUST be plain text (no markdown, no bold, no code blocks). "
++        "NO em dashes. Use lowercase for casual chat. Be concise and direct."
++    )
++
+     if not _soul_loaded:
+         # Fallback to hardcoded identity
+         stable_parts.append(DEFAULT_AGENT_IDENTITY)

@@ -1,0 +1,20 @@
+*** Begin Patch
+*** Update File: plugins/platforms/photon/sidecar/index.mjs
+@@ spectrum-ts handles in-session gRPC reconnects @@
+ // spectrum-ts handles in-session gRPC reconnects internally, but if the async
+ // iterator itself throws or ends, this consumer would stop forever. Wrap it in
+ // a re-subscribe loop with capped exponential backoff + jitter so inbound
+ // always recovers (the adapter dedupes any catch-up replay).
++// NOTE: patched for faster recovery — initial 500ms, max 5s instead of 30s.
+ (async () => {
+-  let backoff = 1000;
++  let backoff = 500;
+   for (;;) {
+     try {
+       for await (const [space, message] of app.messages) {
+-        backoff = 1000; // healthy traffic — reset
++        backoff = 500; // healthy traffic — reset
+@@ healthy traffic @@
+     backoff = Math.min(backoff * 2, 30000);
++    backoff = Math.min(backoff * 2, 5000);
+*** End Patch

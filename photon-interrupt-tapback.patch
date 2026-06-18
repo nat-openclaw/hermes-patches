@@ -1,0 +1,145 @@
+diff --git a/gateway/run.py b/gateway/run.py
+index 817c8441b..e16c5cd55 100644
+--- a/gateway/run.py
++++ b/gateway/run.py
+@@ -340,6 +340,20 @@ def _looks_like_gateway_provider_error(text: str) -> bool:
+     return bool(_GATEWAY_PROVIDER_ERROR_SHAPE_RE.search(body))
+ 
+ 
++_GATEWAY_SILENT_FINAL_SENTINEL = "[[HERMES_SILENT_FINAL]]"
++
++
++def _is_gateway_silent_final_response(text: Any) -> bool:
++    """Return True when the model explicitly requests no final text delivery.
++
++    Gateway tools such as Photon reactions can already produce the user-facing
++    effect for a turn. The agent loop still needs a final assistant message for
++    role alternation, so it emits this exact sentinel; the gateway then drops
++    the outbound text instead of sending a junk fallback like "ok".
++    """
++    return str(text or "").strip() == _GATEWAY_SILENT_FINAL_SENTINEL
++
++
+ def _sanitize_gateway_final_response(platform: Any, text: str) -> str:
+     """Sanitize final gateway replies before sending them to high-noise chats.
+ 
+@@ -349,6 +363,8 @@ def _sanitize_gateway_final_response(platform: Any, text: str) -> str:
+     """
+     if not text:
+         return text
++    if _is_gateway_silent_final_response(text):
++        return ""
+     if _gateway_platform_value(platform) != "telegram":
+         return text
+ 
+@@ -3879,23 +3895,40 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
+         except Exception as _onb_err:
+             logger.debug("Failed to apply busy-input onboarding hint: %s", _onb_err)
+ 
+-        reply_anchor = self._reply_anchor_for_event(event)
+-        thread_meta = self._thread_metadata_for_source(event.source, reply_anchor)
+-        try:
+-            await adapter._send_with_retry(
+-                chat_id=event.source.chat_id,
+-                content=message,
+-                reply_to=(
+-                    reply_anchor
+-                    if event.source.platform == Platform.TELEGRAM
+-                    and event.source.chat_type == "dm"
+-                    and event.source.thread_id
+-                    else (None if event.source.platform == Platform.TELEGRAM and event.source.thread_id else event.message_id)
+-                ),
+-                metadata=thread_meta,
+-            )
+-        except Exception as e:
+-            logger.debug("Failed to send busy-ack: %s", e)
++        # Photon/iMessage: send a ❗ tapback instead of a text ack
++        _is_photon_interrupt = (
++            _gateway_platform_value(event.source.platform) == "photon"
++            and not is_steer_mode
++            and not is_queue_mode
++        )
++
++        if _is_photon_interrupt and hasattr(adapter, "send_reaction") and event.message_id:
++            try:
++                await adapter.send_reaction(
++                    chat_id=event.source.chat_id,
++                    target_message_id=event.message_id,
++                    reaction_type="emphasize",
++                )
++            except Exception as e:
++                logger.debug("Failed to send busy tapback: %s", e)
++        else:
++            reply_anchor = self._reply_anchor_for_event(event)
++            thread_meta = self._thread_metadata_for_source(event.source, reply_anchor)
++            try:
++                await adapter._send_with_retry(
++                    chat_id=event.source.chat_id,
++                    content=message,
++                    reply_to=(
++                        reply_anchor
++                        if event.source.platform == Platform.TELEGRAM
++                        and event.source.chat_type == "dm"
++                        and event.source.thread_id
++                        else (None if event.source.platform == Platform.TELEGRAM and event.source.thread_id else event.message_id)
++                    ),
++                    metadata=thread_meta,
++                )
++            except Exception as e:
++                logger.debug("Failed to send busy-ack: %s", e)
+ 
+         return True
+ 
+@@ -7991,6 +8024,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
+ 
+         # Build the context prompt to inject
+         context_prompt = build_session_context_prompt(context, redact_pii=_redact_pii)
++        if _gateway_platform_value(source.platform) == "photon":
++            context_prompt += (
++                "\n\n[Photon note: If you use photon_react to send a reaction "
++                "and the user does not need a text reply, make your final "
++                f"response exactly {_GATEWAY_SILENT_FINAL_SENTINEL}. The gateway "
++                "will suppress that sentinel and send no message bubble.]"
++            )
+         
+         # If the previous session expired and was auto-reset, prepend a notice
+         # so the agent knows this is a fresh conversation (not an intentional /reset).
+@@ -12836,6 +12876,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
+                 _adapter = self.adapters.get(source.platform)
+                 if _adapter:
+                     _adapter_supports_edit = getattr(_adapter, "SUPPORTS_MESSAGE_EDITING", True)
++                    if not _adapter_supports_edit:
++                        raise RuntimeError("skip streaming for non-editable platform")
+                     _effective_cursor = _scfg.cursor if _adapter_supports_edit else ""
+                     _buffer_only = False
+                     if source.platform == Platform.MATRIX:
+@@ -13110,8 +13152,17 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
+         # Natural assistant status messages are intentionally independent from
+         # tool progress and token streaming. Users can keep tool_progress quiet
+         # in chat platforms while opting into concise mid-turn updates.
++        # Non-editable platforms (iMessage/Photon, BlueBubbles, etc.) cannot
++        # update a bubble in place — interim text becomes permanent spam.
++        _plat_adapter = self.adapters.get(source.platform)
++        _plat_supports_edit = (
++            getattr(_plat_adapter, "SUPPORTS_MESSAGE_EDITING", True)
++            if _plat_adapter
++            else True
++        )
+         interim_assistant_messages_enabled = (
+             source.platform != Platform.WEBHOOK
++            and _plat_supports_edit
+             and bool(
+                 resolve_display_setting(
+                     user_config,
+@@ -14855,6 +14906,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
+             )
+         ):
+             _NOTIFY_INTERVAL = None
++        _notify_adapter_gate = self.adapters.get(source.platform)
++        if _notify_adapter_gate and getattr(
++            _notify_adapter_gate, "SUPPORTS_MESSAGE_EDITING", True
++        ) is False:
++            _NOTIFY_INTERVAL = None
+         _notify_start = time.time()
+ 
+         async def _notify_long_running():

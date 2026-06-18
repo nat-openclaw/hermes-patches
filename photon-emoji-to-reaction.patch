@@ -1,0 +1,365 @@
+diff --git a/plugins/platforms/photon/adapter.py b/plugins/platforms/photon/adapter.py
+index 78902234b..6324b9f40 100644
+--- a/plugins/platforms/photon/adapter.py
++++ b/plugins/platforms/photon/adapter.py
+@@ -62,6 +62,8 @@ from gateway.platforms.base import (
+ )
+ from gateway.platforms.helpers import strip_markdown
+ 
++from agent.agent_runtime_helpers import strip_think_blocks
++
+ from .auth import load_project_credentials
+ 
+ logger = logging.getLogger(__name__)
+@@ -76,6 +78,7 @@ _DEFAULT_SIDECAR_BIND = "127.0.0.1"
+ # limit, but the underlying iMessage protocol limits practical message
+ # size to ~16 KB.  Keep a conservative cap that matches BlueBubbles.
+ _MAX_MESSAGE_LENGTH = 8000
++_DEFAULT_SEND_CHUNK_DELAY_SECONDS = 0.35
+ 
+ # Dedup parameters — the gRPC stream is at-least-once, and a sidecar
+ # reconnect can replay, so keep at least 1k ids for ~48h.
+@@ -104,6 +107,70 @@ def _coerce_port(value: Any, default: int) -> int:
+         return default
+ 
+ 
++def _coerce_bool(value: Any, default: bool = False) -> bool:
++    if value is None:
++        return default
++    if isinstance(value, bool):
++        return value
++    text = str(value).strip().lower()
++    if not text:
++        return default
++    return text in {"1", "true", "yes", "on"}
++
++
++def _coerce_float(value: Any, default: float) -> float:
++    try:
++        return float(value)
++    except (TypeError, ValueError):
++        return default
++
++
++def _first_richlink_value(content: Dict[str, Any], keys: set[str]) -> str:
++    """Return the first readable richlink value matching one of *keys*.
++
++    Spectrum richlink payloads can nest link-preview data differently across
++    senders, so walk the small inbound JSON object instead of depending on a
++    single SDK shape.
++    """
++    stack: List[Any] = [content]
++    seen: set[int] = set()
++    while stack:
++        item = stack.pop(0)
++        if id(item) in seen:
++            continue
++        seen.add(id(item))
++        if isinstance(item, dict):
++            for key, value in item.items():
++                normalized = str(key).lower().replace("_", "")
++                if normalized in keys and isinstance(value, str) and value.strip():
++                    return value.strip()
++            stack.extend(item.values())
++        elif isinstance(item, list):
++            stack.extend(item)
++    return ""
++
++
++def _format_richlink_text(content: Dict[str, Any]) -> str:
++    url = _first_richlink_value(
++        content,
++        {"url", "uri", "href", "link", "canonicalurl", "originalurl"},
++    )
++    title = _first_richlink_value(content, {"title", "name"})
++    summary = _first_richlink_value(
++        content,
++        {"subtitle", "summary", "description", "text", "body"},
++    )
++
++    parts: List[str] = []
++    if title:
++        parts.append(title)
++    if summary and summary not in parts:
++        parts.append(summary)
++    if url and url not in parts:
++        parts.append(url)
++    return "\n".join(parts) or "[Photon rich link received]"
++
++
+ def check_requirements() -> bool:
+     """Return True when both Python deps and the Node sidecar are available."""
+     if not HTTPX_AVAILABLE:
+@@ -162,6 +229,10 @@ class PhotonAdapter(BasePlatformAdapter):
+     Outbound: loopback POSTs to the sidecar's control channel.
+     """
+ 
++    # iMessage bubbles are permanent — no edit API. Match BlueBubbles so the
++    # gateway skips token streaming and interim commentary that would leak
++    # partial/thinking text as separate messages.
++    SUPPORTS_MESSAGE_EDITING = False
+     MAX_MESSAGE_LENGTH = _MAX_MESSAGE_LENGTH
+ 
+     def __init__(self, config: PlatformConfig):
+@@ -198,6 +269,21 @@ class PhotonAdapter(BasePlatformAdapter):
+             os.getenv("PHOTON_SIDECAR_AUTOSTART", "true")
+         ).lower() not in ("0", "false", "no")
+         self._node_bin = os.getenv("PHOTON_NODE_BIN") or shutil.which("node") or "node"
++        self._split_multiline_messages = _coerce_bool(
++            extra.get("split_multiline_messages")
++            if "split_multiline_messages" in extra
++            else os.getenv("PHOTON_SPLIT_MULTILINE_MESSAGES"),
++            False,
++        )
++        self._send_chunk_delay_seconds = max(
++            0.0,
++            _coerce_float(
++                extra.get("send_chunk_delay_seconds")
++                if "send_chunk_delay_seconds" in extra
++                else os.getenv("PHOTON_SEND_CHUNK_DELAY_SECONDS"),
++                _DEFAULT_SEND_CHUNK_DELAY_SECONDS,
++            ),
++        )
+ 
+         # Runtime state
+         self._sidecar_proc: Optional[subprocess.Popen] = None
+@@ -483,6 +569,9 @@ class PhotonAdapter(BasePlatformAdapter):
+         if ctype == "text":
+             text = content.get("text") or ""
+             mtype = MessageType.TEXT
++        elif ctype == "richlink":
++            text = _format_richlink_text(content)
++            mtype = MessageType.TEXT
+         elif ctype in {"attachment", "voice"}:
+             is_voice = ctype == "voice"
+             name = content.get("name") or ("voice" if is_voice else "(unnamed)")
+@@ -519,6 +608,39 @@ class PhotonAdapter(BasePlatformAdapter):
+             text = f"[Photon content type not handled: {ctype}]"
+             mtype = MessageType.TEXT
+ 
++        # Handle reply context — prepend a marker if this is a reply.
++        reply_to_id = event.get("replyTo")
++        if reply_to_id:
++            text = f"[Reply to {reply_to_id}]\n{text}"
++
++        # Handle reactions — surface as a text marker for the agent.
++        if ctype == "reaction":
++            reaction_type = content.get("reaction") or "unknown"
++            target_id = content.get("targetId") or "unknown"
++            text = f"[Reaction: {reaction_type} to message {target_id}]"
++
++        # Intercept single-emoji messages and convert to reactions.
++        # Nat prefers reactions over text replies for short low-content messages.
++        if ctype == "text" and text.strip():
++            _EMOJI_TO_REACTION = {
++                "\u2764\ufe0f": "love", "\u2764": "love",  # ❤️ ❤
++                "\U0001f44d": "like",   # 👍
++                "\U0001f44e": "dislike", # 👎
++                "\U0001f602": "laugh",  # 😂
++                "\U0001f622": "emphasize", # 😢
++                "\U0001f914": "question", # 🤔
++            }
++            _stripped = text.strip()
++            if _stripped in _EMOJI_TO_REACTION and hasattr(self, "send_reaction") and event.get("messageId"):
++                _reaction = _EMOJI_TO_REACTION[_stripped]
++                logger.debug("[photon] intercepting emoji %r as reaction %s", _stripped, _reaction)
++                await self.send_reaction(
++                    chat_id=space_id,
++                    target_message_id=event["messageId"],
++                    reaction_type=_reaction,
++                )
++                return  # drop the message — reaction was the entire response
++
+         # Group-mention gating (parity with BlueBubbles). In group chats with
+         # require_mention enabled, drop messages that don't hit a wake word;
+         # strip the leading wake word from the ones that do. DMs are never
+@@ -549,6 +671,7 @@ class PhotonAdapter(BasePlatformAdapter):
+             media_urls=media_urls,
+             media_types=media_types,
+         )
++        logger.debug(f"[photon] MessageEvent created: message_id={message_event.message_id}, event messageId={event.get('messageId')}")
+         await self.handle_message(message_event)
+ 
+     # -- Sidecar lifecycle -------------------------------------------------
+@@ -615,7 +738,18 @@ class PhotonAdapter(BasePlatformAdapter):
+                 line = await loop.run_in_executor(None, stdout.readline)
+                 if not line:
+                     break
+-                logger.info("[photon-sidecar] %s", line.decode("utf-8", "replace").rstrip())
++                text = line.decode("utf-8", "replace").rstrip()
++                if (
++                    "[spectrum.stream] stream interrupted; reconnecting" in text
++                    or "[spectrum.stream] stream persistently failing; still retrying" in text
++                    or "RetryableStreamError: Live stream ended" in text
++                    or "at consumeLive" in text
++                    or "at async run" in text
++                    or "at process.processTicksAndRejections" in text
++                ):
++                    logger.debug("[photon-sidecar] %s", text)
++                else:
++                    logger.info("[photon-sidecar] %s", text)
+         except Exception as e:  # pragma: no cover - defensive
+             logger.warning("[photon-sidecar] supervisor exited: %s", e)
+ 
+@@ -663,7 +797,63 @@ class PhotonAdapter(BasePlatformAdapter):
+         reply_to: Optional[str] = None,
+         metadata: Optional[Dict[str, Any]] = None,
+     ) -> SendResult:
+-        return await self._sidecar_send(chat_id, self.format_message(content))
++        formatted = self.format_message(content)
++        chunks = self._split_text(formatted, raw_content=content)
++        last_result: Optional[SendResult] = None
++        message_ids: List[str] = []
++
++        for idx, chunk in enumerate(chunks):
++            if idx and self._send_chunk_delay_seconds:
++                await asyncio.sleep(self._send_chunk_delay_seconds)
++            # If reply_to is set, attach every chunk to the original inbound
++            # message. iMessage cannot edit/merge bubbles, so multi-bubble
++            # responses should all stay threaded to the user's message instead
++            # of leaving continuation chunks floating as fresh messages.
++            if reply_to:
++                result = await self._sidecar_reply(chat_id, chunk, reply_to)
++                if not result.success:
++                    logger.warning(
++                        "[photon] threaded reply failed, sending fresh message: %s",
++                        result.error,
++                    )
++                    result = await self._sidecar_send(chat_id, chunk)
++            else:
++                result = await self._sidecar_send(chat_id, chunk)
++            if not result.success:
++                return result
++            last_result = result
++            if result.message_id:
++                message_ids.append(result.message_id)
++
++        if last_result is None:
++            return SendResult(success=True)
++        if len(message_ids) > 1:
++            return SendResult(
++                success=True,
++                message_id=message_ids[-1],
++                continuation_message_ids=tuple(message_ids[:-1]),
++                raw_response=last_result.raw_response,
++            )
++        return last_result
++
++    def _split_text(self, content: str, *, raw_content: Optional[str] = None) -> List[str]:
++        """Split outbound text into iMessage bubbles.
++
++        Oversized replies are always split with the shared markdown-aware
++        chunker.  When ``split_multiline_messages`` is enabled, short chatty
++        replies separated by blank lines are also delivered as separate
++        bubbles, while code blocks stay intact.
++        """
++        if not content:
++            return [content]
++        if len(content) > self.MAX_MESSAGE_LENGTH:
++            return self.truncate_message(content, self.MAX_MESSAGE_LENGTH)
++        if not self._split_multiline_messages:
++            return [content]
++        if "```" in (raw_content or content):
++            return [content]
++        chunks = [part.strip() for part in re.split(r"\n\s*\n+", content) if part.strip()]
++        return chunks or [content]
+ 
+     # -- Outbound media (parity with the BlueBubbles iMessage channel) -----
+     #
+@@ -783,7 +973,8 @@ class PhotonAdapter(BasePlatformAdapter):
+         return {"name": chat_id, "type": "dm", "id": chat_id}
+ 
+     def format_message(self, content: str) -> str:
+-        return strip_markdown(content)
++        cleaned = strip_think_blocks(None, content or "")
++        return strip_markdown(cleaned)
+ 
+     async def _send_with_retry(
+         self,
+@@ -864,6 +1055,76 @@ class PhotonAdapter(BasePlatformAdapter):
+             return SendResult(success=False, error=str(e))
+         return SendResult(success=True, message_id=data.get("messageId"))
+ 
++    async def _sidecar_reply(
++        self, space_id: str, text: str, reply_to_message_id: str,
++    ) -> SendResult:
++        """POST to the sidecar's /reply endpoint for threaded replies."""
++        if len(text) > self.MAX_MESSAGE_LENGTH:
++            logger.warning(
++                "[photon] truncating reply from %d to %d chars",
++                len(text), self.MAX_MESSAGE_LENGTH,
++            )
++            text = text[: self.MAX_MESSAGE_LENGTH]
++        body: Dict[str, Any] = {
++            "spaceId": space_id,
++            "text": text,
++            "replyToMessageId": reply_to_message_id,
++        }
++        try:
++            data = await self._sidecar_call("/reply", body)
++        except Exception as e:
++            return SendResult(success=False, error=str(e))
++        return SendResult(success=True, message_id=data.get("messageId"))
++
++    async def send_reaction(
++        self,
++        chat_id: str,
++        target_message_id: str,
++        reaction_type: str,
++        metadata: Optional[Dict[str, Any]] = None,
++    ) -> SendResult:
++        """Send a tapback reaction to a message.
++
++        reaction_type should be one of: "love", "like", "dislike", "laugh",
++        "emphasize", "question" (iMessage tapbacks).
++        """
++        body: Dict[str, Any] = {
++            "spaceId": chat_id,
++            "reactionType": reaction_type,
++            "targetMessageId": target_message_id,
++        }
++        try:
++            data = await self._sidecar_call("/react", body)
++        except Exception as e:
++            return SendResult(success=False, error=str(e))
++        message_id = data.get("messageId")
++        if not message_id:
++            return SendResult(success=False, error=f"reaction not delivered: {data}")
++        return SendResult(success=True, message_id=message_id)
++
++    async def send_rich_link(
++        self,
++        chat_id: str,
++        url: str,
++        title: Optional[str] = None,
++        summary: Optional[str] = None,
++        metadata: Optional[Dict[str, Any]] = None,
++    ) -> SendResult:
++        """Send a rich link preview card."""
++        body: Dict[str, Any] = {
++            "spaceId": chat_id,
++            "url": url,
++        }
++        if title:
++            body["title"] = title
++        if summary:
++            body["summary"] = summary
++        try:
++            data = await self._sidecar_call("/send-richlink", body)
++        except Exception as e:
++            return SendResult(success=False, error=str(e))
++        return SendResult(success=True, message_id=data.get("messageId"))
++
+     async def _sidecar_send_attachment(
+         self,
+         space_id: str,
+@@ -1046,7 +1307,8 @@ async def _standalone_send(
+         (pconfig.extra or {}).get("sidecar_port") or os.getenv("PHOTON_SIDECAR_PORT"),
+         _DEFAULT_SIDECAR_PORT,
+     )
+-    token = os.getenv("PHOTON_SIDECAR_TOKEN")
++    extra = pconfig.extra or {}
++    token = extra.get("sidecar_token") or os.getenv("PHOTON_SIDECAR_TOKEN")
+     if not token:
+         return {
+             "error": (
