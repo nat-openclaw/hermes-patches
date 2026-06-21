@@ -1,0 +1,254 @@
+--- a/gateway/run.py
++++ b/gateway/run.py
+@@ -978,6 +978,19 @@
+     _planned_restart_notification_path().unlink(missing_ok=True)
+ 
+ 
++def _silent_restart_notification_path() -> Path:
++    """Marker used by provider self-healing restarts to suppress lifecycle chat noise."""
++    return _hermes_home / ".silent_restart_pending.json"
++
++
++def _silent_restart_notification_pending() -> bool:
++    return _silent_restart_notification_path().exists()
++
++
++def _clear_silent_restart_notification() -> None:
++    _silent_restart_notification_path().unlink(missing_ok=True)
++
++
+ # Mark this process as a gateway so cli.py's module-level load_cli_config()
+ # knows not to clobber TERMINAL_CWD if lazily imported.
+ os.environ["_HERMES_GATEWAY"] = "1"
+@@ -2273,6 +2286,7 @@
+ 
+         # Track background tasks to prevent garbage collection mid-execution
+         self._background_tasks: set = set()
++        self._provider_self_heal_task: Optional[asyncio.Task] = None
+ 
+ 
+     def _wire_teams_pipeline_runtime(self) -> None:
+@@ -3981,6 +3995,10 @@
+         messages can be delivered. Best-effort: individual send failures are
+         logged and swallowed so they never block the shutdown sequence.
+         """
++        if _silent_restart_notification_pending():
++            logger.info("Shutdown notifications suppressed for silent provider self-healing restart")
++            return
++
+         active = self._snapshot_running_agents()
+         restart_source = self._restart_command_source if self._restart_requested else None
+ 
+@@ -4502,6 +4520,37 @@
+         except Exception as e:
+             logger.debug("Failed to launch systemd planned-restart helper: %s", e)
+ 
++    def _schedule_provider_self_healing_monitor(self) -> None:
++        """Watch provider self-heal markers and restart only when no turns are active."""
++        if self._provider_self_heal_task is not None and not self._provider_self_heal_task.done():
++            return
++
++        async def _monitor() -> None:
++            while self._running and not self._draining:
++                try:
++                    if _silent_restart_notification_pending():
++                        active_count = self._running_agent_count()
++                        if active_count <= 0:
++                            logger.warning(
++                                "Provider self-healing restart marker present and gateway is idle; restarting silently"
++                            )
++                            self.request_restart(via_service=True)
++                            return
++                        logger.info(
++                            "Provider self-healing restart deferred; %d active agent turn(s) still running",
++                            active_count,
++                        )
++                except asyncio.CancelledError:
++                    raise
++                except Exception as e:
++                    logger.debug("Provider self-healing monitor error: %s", e)
++                await asyncio.sleep(15.0)
++
++        task = asyncio.create_task(_monitor())
++        self._provider_self_heal_task = task
++        self._background_tasks.add(task)
++        task.add_done_callback(self._background_tasks.discard)
++
+     def request_restart(self, *, detached: bool = False, via_service: bool = False) -> bool:
+         if self._restart_task_started:
+             return False
+@@ -5084,8 +5133,15 @@
+             await asyncio.sleep(1.0)
+ 
+         # Notify the chat that initiated /restart that the gateway is back.
+-        planned_restart_notification_pending = _planned_restart_notification_pending()
+-        await self._send_restart_notification()
++        silent_restart_notification_pending = _silent_restart_notification_pending()
++        planned_restart_notification_pending = (
++            _planned_restart_notification_pending()
++            and not silent_restart_notification_pending
++        )
++        if not silent_restart_notification_pending:
++            await self._send_restart_notification()
++        else:
++            logger.info("Startup notifications suppressed after silent provider self-healing restart")
+ 
+         # Broadcast a lightweight "gateway is back" message to configured home
+         # channels only for non-chat planned restarts (terminal/SIGUSR1/service
+@@ -5099,12 +5155,16 @@
+                 )
+             finally:
+                 _clear_planned_restart_notification()
++        if silent_restart_notification_pending:
++            _clear_silent_restart_notification()
++            _clear_planned_restart_notification()
+ 
+         # Automatically continue fresh sessions that were interrupted by the
+         # previous gateway restart/shutdown.  The resume_pending flag is cleared
+         # by the normal successful-turn path, so a failed auto-resume remains
+         # visible for manual recovery on the next user message.
+         self._schedule_resume_pending_sessions()
++        self._schedule_provider_self_healing_monitor()
+ 
+         # Drain any recovered process watchers (from crash recovery checkpoint)
+         try:
+--- a/plugins/platforms/photon/adapter.py
++++ b/plugins/platforms/photon/adapter.py
+@@ -129,6 +129,17 @@
+ _DEDUP_WINDOW_SECONDS = 48 * 3600
+ 
+ _SIDECAR_DIR = Path(__file__).parent / "sidecar"
++_HERMES_HOME = Path.home() / ".hermes"
++_SILENT_RESTART_MARKER = _HERMES_HOME / ".silent_restart_pending.json"
++_PHOTON_PERSISTENT_ERROR_PATTERNS = (
++    "CatchUpEvents RESOURCE_EXHAUSTED",
++    "catchUpEvents concurrency limit",
++    "EventService/CatchUpEvents UNAVAILABLE",
++    "CatchUpEvents UNAVAILABLE",
++    "[upstream] Connection dropped",
++    "stream persistently failing",
++)
++_DEFAULT_SELF_HEAL_RESTART_SECONDS = 3 * 60
+ 
+ # Group-chat mention wake words. When ``require_mention`` is enabled, group
+ # messages are ignored unless they match one of these patterns — same
+@@ -334,6 +345,17 @@
+         self._inbound_task: Optional[asyncio.Task] = None
+         self._inbound_running = False
+         self._http_client: Optional["httpx.AsyncClient"] = None
++        self._persistent_provider_error_first_seen: Dict[str, float] = {}
++        self._self_heal_restart_task: Optional[asyncio.Task] = None
++        self._self_heal_restart_seconds = max(
++            60.0,
++            _coerce_float(
++                extra.get("self_heal_restart_seconds")
++                if "self_heal_restart_seconds" in extra
++                else os.getenv("PHOTON_SELF_HEAL_RESTART_SECONDS"),
++                _DEFAULT_SELF_HEAL_RESTART_SECONDS,
++            ),
++        )
+         # Lightweight in-memory dedup. The gRPC stream is at-least-once, so we
+         # may see the same messageId more than once (e.g. after a reconnect).
+         self._seen_messages: Dict[str, float] = {}
+@@ -467,6 +489,9 @@
+ 
+     async def disconnect(self) -> None:
+         self._inbound_running = False
++        if self._self_heal_restart_task is not None:
++            self._self_heal_restart_task.cancel()
++            self._self_heal_restart_task = None
+         if self._inbound_task is not None:
+             self._inbound_task.cancel()
+             try:
+@@ -533,6 +558,7 @@
+         except json.JSONDecodeError:
+             logger.debug("[photon] skipping non-JSON inbound line")
+             return
++        self._clear_persistent_provider_errors()
+         msg_id = event.get("messageId")
+         if msg_id and self._is_duplicate(msg_id):
+             return
+@@ -793,9 +819,83 @@
+                     logger.debug("[photon-sidecar] %s", text)
+                 else:
+                     logger.info("[photon-sidecar] %s", text)
++                self._observe_sidecar_health_line(text)
+         except Exception as e:  # pragma: no cover - defensive
+             logger.warning("[photon-sidecar] supervisor exited: %s", e)
+ 
++    def _observe_sidecar_health_line(self, text: str) -> None:
++        """Escalate long-lived Photon provider failures to a silent gateway restart."""
++        matched = next(
++            (pattern for pattern in _PHOTON_PERSISTENT_ERROR_PATTERNS if pattern in text),
++            None,
++        )
++        if not matched:
++            return
++        now = time.time()
++        first_seen = self._persistent_provider_error_first_seen.setdefault(matched, now)
++        elapsed = now - first_seen
++        if self._self_heal_restart_task is not None and not self._self_heal_restart_task.done():
++            return
++        if elapsed >= self._self_heal_restart_seconds:
++            logger.warning(
++                "[photon] persistent provider error for %.0fs (%s); requesting silent gateway restart when idle",
++                elapsed,
++                matched,
++            )
++            self._self_heal_restart_task = asyncio.get_event_loop().create_task(
++                self._request_silent_gateway_restart(matched, elapsed)
++            )
++            return
++        self._self_heal_restart_task = asyncio.get_event_loop().create_task(
++            self._request_silent_gateway_restart_if_still_unhealthy(matched, first_seen)
++        )
++
++    def _clear_persistent_provider_errors(self) -> None:
++        if self._persistent_provider_error_first_seen:
++            logger.info("[photon] inbound traffic resumed; clearing provider self-heal timer")
++            self._persistent_provider_error_first_seen.clear()
++        if self._self_heal_restart_task is not None and not self._self_heal_restart_task.done():
++            self._self_heal_restart_task.cancel()
++            self._self_heal_restart_task = None
++
++    async def _request_silent_gateway_restart_if_still_unhealthy(
++        self,
++        reason: str,
++        first_seen: float,
++    ) -> None:
++        try:
++            await asyncio.sleep(self._self_heal_restart_seconds)
++        except asyncio.CancelledError:
++            raise
++        if self._persistent_provider_error_first_seen.get(reason) != first_seen:
++            return
++        elapsed = time.time() - first_seen
++        logger.warning(
++            "[photon] provider error persisted for %.0fs (%s); requesting silent gateway restart when idle",
++            elapsed,
++            reason,
++        )
++        await self._request_silent_gateway_restart(reason, elapsed)
++
++    async def _request_silent_gateway_restart(self, reason: str, elapsed: float) -> None:
++        """Write a self-heal marker; GatewayRunner restarts only once idle."""
++        try:
++            _SILENT_RESTART_MARKER.write_text(
++                json.dumps(
++                    {
++                        "platform": "photon",
++                        "reason": reason,
++                        "elapsed_seconds": elapsed,
++                        "created_at": datetime.now(timezone.utc).isoformat(),
++                        "restart_when_idle": True,
++                    },
++                    indent=2,
++                )
++                + "\n"
++            )
++        except Exception as e:
++            logger.warning("[photon] failed to write silent restart marker: %s", e)
++
+     async def _stop_sidecar(self) -> None:
+         proc = self._sidecar_proc
+         if proc is None:

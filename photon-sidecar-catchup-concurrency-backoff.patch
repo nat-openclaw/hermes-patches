@@ -1,0 +1,179 @@
+diff --git a/plugins/platforms/photon/sidecar/index.mjs b/plugins/platforms/photon/sidecar/index.mjs
+index 0000000..0000000 100644
+--- a/plugins/platforms/photon/sidecar/index.mjs
++++ b/plugins/platforms/photon/sidecar/index.mjs
+@@ -92,12 +92,56 @@
+   process.exit(3);
+ }
+ 
+-const app = await Spectrum({
++let app = await Spectrum({
+   projectId,
+   projectSecret,
+   providers: [imessage.config()],
+   options: { flattenGroups: true },
+ });
++let appRestartLock = Promise.resolve();
++
++async function createSpectrumApp() {
++  return await Spectrum({
++    projectId,
++    projectSecret,
++    providers: [imessage.config()],
++    options: { flattenGroups: true },
++  });
++}
++
++async function stopSpectrumApp() {
++  const current = app;
++  if (!current) return;
++  app = null;
++  try {
++    await Promise.race([
++      current.stop(),
++      new Promise((resolve) => setTimeout(resolve, 5000)),
++    ]);
++  } catch (e) {
++    console.error(
++      "photon-sidecar: app.stop() failed: " +
++        (e && e.stack ? e.stack : String(e))
++    );
++  }
++}
++
++async function restartSpectrumApp(reason) {
++  appRestartLock = appRestartLock.then(async () => {
++    console.error(`photon-sidecar: restarting Spectrum client (${reason})`);
++    await stopSpectrumApp();
++    // Brief pause so Photon can release CatchUpEvents leases before we reconnect.
++    await new Promise((resolve) => setTimeout(resolve, LEASE_RELEASE_PAUSE_MS));
++    app = await createSpectrumApp();
++  });
++  return appRestartLock;
++}
++
++async function withSpectrumApp(fn) {
++  await appRestartLock;
++  if (!app) throw new Error("Spectrum client not ready");
++  return fn(app);
++}
+ 
+ // ---------------------------------------------------------------------------
+ // Inbound: forward `app.messages` (gRPC stream) to the Python consumer.
+@@ -404,12 +448,38 @@
+ // iterator itself throws or ends, this consumer would stop forever. Wrap it in
+ // a re-subscribe loop with capped exponential backoff + jitter so inbound
+ // always recovers (the adapter dedupes any catch-up replay).
++// Photon/Spectrum enforces a catchUpEvents concurrency limit. If reconnects
++// are too aggressive after stream drops, stale upstream streams can accumulate
++// and every new subscription gets rejected with RESOURCE_EXHAUSTED. Tear down
++// the Spectrum client before re-subscribing and use a long cooldown for that
++// specific server-side limit so leases have time to drain.
++const DEFAULT_INBOUND_BACKOFF_MS = 1000;
++const MAX_INBOUND_BACKOFF_MS = 30000;
++const RESOURCE_EXHAUSTED_BACKOFF_MS = 10 * 60 * 1000;
++const MAX_RESOURCE_EXHAUSTED_BACKOFF_MS = 30 * 60 * 1000;
++const LEASE_RELEASE_PAUSE_MS = 3000;
++
++function isCatchUpConcurrencyLimit(e) {
++  const msg = String(e?.message || e || "");
++  return (
++    msg.includes("CatchUpEvents") &&
++    (msg.includes("RESOURCE_EXHAUSTED") || msg.includes("concurrency limit"))
++  );
++}
++
+ (async () => {
+-  let backoff = 1000;
++  let backoff = DEFAULT_INBOUND_BACKOFF_MS;
++  let concurrencyFailures = 0;
+   for (;;) {
++    let hitConcurrencyLimit = false;
+     try {
++      await appRestartLock;
++      if (!app) {
++        app = await createSpectrumApp();
++      }
+       for await (const [space, message] of app.messages) {
+-        backoff = 1000; // healthy traffic — reset
++        backoff = DEFAULT_INBOUND_BACKOFF_MS; // healthy traffic — reset
++        concurrencyFailures = 0;
+         // Only forward inbound messages (ignore our own outbound echoes).
+         if (message && message.direction && message.direction !== "inbound") {
+           continue;
+@@ -422,15 +492,35 @@
+       }
+       console.error("photon-sidecar: inbound stream ended — re-subscribing");
+     } catch (e) {
+-      console.error(
+-        "photon-sidecar: inbound stream errored — restarting: " +
+-          (e && e.message ? e.message : String(e))
+-      );
++      const msg = e && e.message ? e.message : String(e);
++      if (isCatchUpConcurrencyLimit(e)) {
++        hitConcurrencyLimit = true;
++        concurrencyFailures += 1;
++        backoff = Math.min(
++          RESOURCE_EXHAUSTED_BACKOFF_MS * concurrencyFailures,
++          MAX_RESOURCE_EXHAUSTED_BACKOFF_MS
++        );
++        console.error(
++          "photon-sidecar: inbound stream hit Photon CatchUpEvents concurrency limit; " +
++            `cooling down for ${Math.round(backoff / 1000)}s before re-subscribing: ${msg}`
++        );
++      } else {
++        console.error(
++          "photon-sidecar: inbound stream errored — restarting: " + msg
++        );
++      }
+     }
+     await new Promise((r) =>
+       setTimeout(r, backoff + Math.random() * backoff * 0.2)
+     );
+-    backoff = Math.min(backoff * 2, 30000);
++    await restartSpectrumApp(
++      hitConcurrencyLimit
++        ? "CatchUpEvents concurrency limit"
++        : "inbound stream drop"
++    );
++    if (!hitConcurrencyLimit) {
++      backoff = Math.min(backoff * 2, MAX_INBOUND_BACKOFF_MS);
++    }
+   }
+ })();
+ 
+@@ -540,11 +630,13 @@
+   // even when the inbound cache was cold.
+   if (phoneTarget && imessage) {
+     try {
+-      const im = imessage(app);
+-      const dmId = DM_CHAT_GUID_RE.test(spaceId)
+-        ? spaceId
+-        : `any;-;${phoneTarget}`;
+-      const space = await im.space.get(dmId);
++      const space = await withSpectrumApp(async (spectrumApp) => {
++        const im = imessage(spectrumApp);
++        const dmId = DM_CHAT_GUID_RE.test(spaceId)
++          ? spaceId
++          : `any;-;${phoneTarget}`;
++        return im.space.get(dmId);
++      });
+       rememberKnownSpace(spaceId, space);
+       rememberKnownSpace(phoneTarget, space);
+       rememberKnownSpace(space?.id, space);
+@@ -750,14 +842,7 @@
+ 
+ async function shutdown(signal) {
+   console.error(`photon-sidecar: received ${signal}, stopping...`);
+-  try {
+-    await Promise.race([
+-      app.stop(),
+-      new Promise((resolve) => setTimeout(resolve, 3000)),
+-    ]);
+-  } catch (e) {
+-    console.error("photon-sidecar: app.stop() failed: " + String(e));
+-  }
++  await stopSpectrumApp();
+   server.close(() => process.exit(0));
+   setTimeout(() => process.exit(1), 500).unref();
+ }

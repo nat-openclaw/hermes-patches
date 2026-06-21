@@ -1,0 +1,43 @@
+diff --git a/gateway/run.py b/gateway/run.py
+index 817c8441b..0598dbe80 100644
+--- a/gateway/run.py
++++ b/gateway/run.py
+@@ -12836,6 +12836,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
+                 _adapter = self.adapters.get(source.platform)
+                 if _adapter:
+                     _adapter_supports_edit = getattr(_adapter, "SUPPORTS_MESSAGE_EDITING", True)
++                    if not _adapter_supports_edit:
++                        raise RuntimeError("skip streaming for non-editable platform")
+                     _effective_cursor = _scfg.cursor if _adapter_supports_edit else ""
+                     _buffer_only = False
+                     if source.platform == Platform.MATRIX:
+@@ -13110,8 +13112,17 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
+         # Natural assistant status messages are intentionally independent from
+         # tool progress and token streaming. Users can keep tool_progress quiet
+         # in chat platforms while opting into concise mid-turn updates.
++        # Non-editable platforms (iMessage/Photon, BlueBubbles, etc.) cannot
++        # update a bubble in place — interim text becomes permanent spam.
++        _plat_adapter = self.adapters.get(source.platform)
++        _plat_supports_edit = (
++            getattr(_plat_adapter, "SUPPORTS_MESSAGE_EDITING", True)
++            if _plat_adapter
++            else True
++        )
+         interim_assistant_messages_enabled = (
+             source.platform != Platform.WEBHOOK
++            and _plat_supports_edit
+             and bool(
+                 resolve_display_setting(
+                     user_config,
+@@ -14855,6 +14866,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
+             )
+         ):
+             _NOTIFY_INTERVAL = None
++        _notify_adapter_gate = self.adapters.get(source.platform)
++        if _notify_adapter_gate and getattr(
++            _notify_adapter_gate, "SUPPORTS_MESSAGE_EDITING", True
++        ) is False:
++            _NOTIFY_INTERVAL = None
+         _notify_start = time.time()
+ 
+         async def _notify_long_running():

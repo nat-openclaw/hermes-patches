@@ -1,0 +1,36 @@
+diff --git a/agent/turn_context.py b/agent/turn_context.py
+index e94d43279..206598f6b 100644
+--- a/agent/turn_context.py
++++ b/agent/turn_context.py
+@@ -340,6 +340,31 @@ def build_turn_context(
+     except Exception as exc:
+         logger.warning("pre_llm_call hook failed: %s", exc)
+ 
++
++    # ── LTM auto-context injection ──
++    # Automatically fetch relevant long-term memory context for the user's
++    # message and inject it into the conversation.
++    if original_user_message and isinstance(original_user_message, str):
++        try:
++            import subprocess
++            import os
++            from hermes_constants import get_hermes_home
++            ltm_script = os.path.join(str(get_hermes_home()), "scripts", "ltm.py")
++            if os.path.exists(ltm_script):
++                _ltm_result = subprocess.run(
++                    ["python3", ltm_script, "context", original_user_message[:500]],
++                    capture_output=True, text=True, timeout=5
++                )
++                if _ltm_result.returncode == 0 and _ltm_result.stdout.strip():
++                    _ltm_context = _ltm_result.stdout.strip()
++                    if plugin_user_context:
++                        plugin_user_context += "\n\n## Relevant Long-Term Memory\n" + _ltm_context
++                    else:
++                        plugin_user_context = "## Relevant Long-Term Memory\n" + _ltm_context
++                    logger.debug("LTM auto-context injected for: %s", original_user_message[:50])
++        except Exception as _ltm_exc:
++            logger.debug("LTM auto-context failed (non-fatal): %s", _ltm_exc)
++
+     # Per-turn file-mutation verifier state.
+     agent._turn_failed_file_mutations = {}
+ 

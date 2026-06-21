@@ -1,0 +1,38 @@
+diff --git a/plugins/platforms/photon/adapter.py b/plugins/platforms/photon/adapter.py
+index db2f176bb..3a7160b81 100644
+--- a/plugins/platforms/photon/adapter.py
++++ b/plugins/platforms/photon/adapter.py
+@@ -89,13 +89,18 @@ _SIDECAR_DIR = Path(__file__).parent / "sidecar"
+ _HERMES_HOME = Path.home() / ".hermes"
+ _SILENT_RESTART_MARKER = _HERMES_HOME / ".silent_restart_pending.json"
+ _PHOTON_PERSISTENT_ERROR_PATTERNS = (
+-    "CatchUpEvents RESOURCE_EXHAUSTED",
+-    "catchUpEvents concurrency limit",
+     "EventService/CatchUpEvents UNAVAILABLE",
+     "CatchUpEvents UNAVAILABLE",
+     "[upstream] Connection dropped",
+     "stream persistently failing",
+ )
++# CatchUpEvents concurrency limit is self-inflicted by stale gRPC leases; restarting
++# the gateway spawns another sidecar and makes the limit worse. The sidecar handles
++# it with client teardown + long backoff instead.
++_PHOTON_CONCURRENCY_LIMIT_PATTERNS = (
++    "CatchUpEvents RESOURCE_EXHAUSTED",
++    "catchUpEvents concurrency limit",
++)
+ _DEFAULT_SELF_HEAL_RESTART_SECONDS = 3 * 60
+ 
+ # Group-chat mention wake words. When ``require_mention`` is enabled, group
+@@ -760,6 +765,12 @@ class PhotonAdapter(BasePlatformAdapter):
+ 
+     def _observe_sidecar_health_line(self, text: str) -> None:
+         """Escalate long-lived Photon provider failures to a silent gateway restart."""
++        if any(pattern in text for pattern in _PHOTON_CONCURRENCY_LIMIT_PATTERNS):
++            logger.warning(
++                "[photon] CatchUpEvents concurrency limit — sidecar will cool down and "
++                "restart its Spectrum client; not requesting gateway restart"
++            )
++            return
+         matched = next(
+             (pattern for pattern in _PHOTON_PERSISTENT_ERROR_PATTERNS if pattern in text),
+             None,

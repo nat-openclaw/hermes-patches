@@ -1,8 +1,8 @@
 diff --git a/agent/conversation_compression.py b/agent/conversation_compression.py
-index 913c0e25d..16b491d5a 100644
+index 913c0e25d..e7890a48c 100644
 --- a/agent/conversation_compression.py
 +++ b/agent/conversation_compression.py
-@@ -494,6 +494,17 @@ def compress_context(
+@@ -494,6 +494,27 @@ def compress_context(
      if todo_snapshot:
          compressed.append({"role": "user", "content": todo_snapshot})
  
@@ -10,9 +10,19 @@ index 913c0e25d..16b491d5a 100644
 +    # remembers to follow formatting rules (plain text, no markdown,
 +    # no em dashes, lowercase for casual chat, etc.)
 +    _soul_reminder = (
-+        "[System note: Context was compressed. Remember to follow SOUL.md "
-+        "style rules: plain text replies (no markdown, no code blocks, no bold), "
-+        "no em dashes, lowercase for casual chat, concise and direct.]"
++        "[SYSTEM: COMPRESSION BOUNDARY. Previous context summarized above. "
++        "DO NOT REITERATE OR EXPLAIN THE SUMMARY.\n\n"
++        "IF USER SENDS A GREETING (hey/hi/hello/yo/sup/heya/howdy/what's up/"
++        "how's it going/hello there/hiya):\n"
++        "  -> Respond with a simple greeting back\n"
++        "  -> Do NOT explain what you were doing\n"
++        "  -> Do NOT summarize previous work\n"
++        "  -> Do NOT reference the compressed content\n\n"
++        "IF USER SENDS A QUESTION/TASK:\n"
++        "  -> Answer normally, using summary as reference only\n"
++        "  -> Do NOT preface with 'Based on the previous conversation...'\n\n"
++        "STYLE: plain text, no markdown, no bold, no code blocks, "
++        "no em dashes, lowercase for casual.]"
 +    )
 +    compressed.append({"role": "user", "content": _soul_reminder})
 +
